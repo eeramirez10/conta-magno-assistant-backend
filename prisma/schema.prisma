@@ -235,6 +235,7 @@ model NumberPolicy {
   decision String @default("AUTO")
   reason String?
   remoteStatus String?
+  automationResumeAfter DateTime?
   updatedAt DateTime @updatedAt
 }
 model ChatAttachment {

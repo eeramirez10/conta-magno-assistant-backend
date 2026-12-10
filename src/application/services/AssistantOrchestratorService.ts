@@ -47,7 +47,7 @@ export class AssistantOrchestratorService {
 
   public scopeGate?: (conversationId: string, messageId: string, shouldContinue: () => Promise<boolean>) => Promise<{ proceed: boolean; replyText: string | null }>;
   public attachmentContext?: (messageId: string) => Promise<string>;
-  public automationAllowed?: (waId: string) => Promise<boolean>;
+  public automationAllowed?: (waId: string, messageId: string) => Promise<boolean>;
 
   public async processSavedIncoming(provider: IWhatsAppProvider, incoming: UnifiedIncomingMessage, messageId: string): Promise<unknown> {
     const contact = await this.contactService.getByWaId({ waId: incoming.waId });
@@ -94,6 +94,7 @@ export class AssistantOrchestratorService {
         throw error;
       });
       if (!message) return { ok: true, replyText: "duplicate_ignored", folio: "DUPLICATE" };
+      if (this.automationAllowed && !await this.automationAllowed(incoming.waId, message.id)) return { ok: true, replyText: "automation_paused", folio: "PAUSED" };
 
       // Start the alert alongside the assistant; keep it inside the contact activity
       // so deletion waits until its delivery records have settled.
@@ -103,7 +104,7 @@ export class AssistantOrchestratorService {
       try {
         if (humanControlActive) return { ok: true, replyText: "human_control_active", folio: "HUMAN" };
         if (this.isUnsupportedIncomingMessage(incoming)) {
-          return await this.handleUnsupportedIncomingMessage(provider, conversation.id, incoming);
+          return await this.handleUnsupportedIncomingMessage(provider, conversation.id, incoming, message.id);
         }
 
         const queue = this.getQueueState(conversation.id);
@@ -157,21 +158,20 @@ export class AssistantOrchestratorService {
     if (conversation.stage === ConversationStage.PENDING_HUMAN) {
       return { ok: true, replyText: "human_control_active", folio: "HUMAN" };
     }
+    if (batch.length === 0) return { ok: true, replyText: "duplicate_ignored", folio: "DUPLICATE" };
+    const sourceMessageId = batch[batch.length - 1].messageId;
     const controlWaId = (await this.contactService.getById(contactId))?.waId;
     const controlVersion = this.conversationService.getHumanControlVersion(conversationId);
     const shouldContinue = async () => {
       const current = await this.conversationService.getConversation(conversationId);
-      return Boolean((!this.automationAllowed || await this.automationAllowed(controlWaId ?? "")) && !this.contactService.isDeleting(contactId) && current && current.stage !== ConversationStage.PENDING_HUMAN &&
+      return Boolean((!this.automationAllowed || await this.automationAllowed(controlWaId ?? "", sourceMessageId)) && !this.contactService.isDeleting(contactId) && current && current.stage !== ConversationStage.PENDING_HUMAN &&
         this.conversationService.getHumanControlVersion(conversationId) === controlVersion);
     };
+    if (!await shouldContinue()) return { ok: true, replyText: "automation_paused", folio: "PAUSED" };
 
     let contact = await this.contactService.getById(contactId);
     if (!contact) {
       throw new Error("Contacto no encontrado");
-    }
-
-    if (batch.length === 0) {
-      return { ok: true, replyText: "duplicate_ignored", folio: "DUPLICATE" };
     }
 
     const acceptedBatch = batch;
@@ -417,10 +417,11 @@ export class AssistantOrchestratorService {
   private async handleUnsupportedIncomingMessage(
     provider: IWhatsAppProvider,
     conversationId: string,
-    incoming: UnifiedIncomingMessage
+    incoming: UnifiedIncomingMessage,
+    messageId: string
   ): Promise<{ ok: boolean; replyText: string; folio: string }> {
     const current = await this.conversationService.getConversation(conversationId);
-    if (!current || current.stage === ConversationStage.PENDING_HUMAN) {
+    if (!current || current.stage === ConversationStage.PENDING_HUMAN || (this.automationAllowed && !await this.automationAllowed(incoming.waId, messageId))) {
       return { ok: true, replyText: "human_control_active", folio: "HUMAN" };
     }
     const replyText = AssistantOrchestratorService.unsupportedNonTextReply;

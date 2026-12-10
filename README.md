@@ -193,7 +193,9 @@ El panel permite adjuntar hasta cinco archivos: PDF, Word, Excel, imágenes, CSV
 
 El webhook Meta guarda cada mensaje y su trabajo antes de confirmar recepción. Un worker procesa la cola de una instancia de backend, con deduplicación por ID de WhatsApp. Los trabajos pendientes sobreviven a reinicios; los que estaban ejecutándose se marcan fallidos para revisión porque podrían haber generado efectos externos. No se reenvían automáticamente mensajes de resultado incierto. Los errores quedan visibles en el panel.
 
-El filtro de IA evalúa cada entrada no autorizada explícitamente por un operador antes de crear leads, avisos o respuestas. Publicidad, dudas y fallos de clasificación quedan en revisión silenciosa. Autorizar un número habilita su atención futura y evalúa si hay pendientes; bloquearlo desactiva la atención local inmediatamente e intenta sincronizarlo con Meta. Un fallo remoto mantiene el bloqueo local y muestra `FAILED` para reintentar. La lista de bloqueos no se elimina al borrar un contacto. No se envían solicitudes automáticas de baja a terceros.
+El filtro de IA evalúa cada entrada no autorizada explícitamente por un operador antes de crear leads, avisos o respuestas. Publicidad, dudas y fallos de clasificación quedan en revisión silenciosa. Autorizar un número por revisar habilita su atención futura y evalúa si hay pendientes. El bloqueo es exclusivamente interno: detiene la IA para todas las conversaciones del número, sin llamadas de bloqueo a Meta, pero permite tomar control y responder manualmente con texto o adjuntos. Los mensajes de bloqueados se conservan visibles sin procesamiento automático. Al desbloquear, `automationResumeAfter` establece un corte persistente: la IA espera un mensaje nuevo, sin retomar mensajes ni trabajos anteriores. Los campos `remoteStatus` y `warning` se mantienen nulos por compatibilidad. La lista de bloqueos no se elimina al borrar un contacto.
+
+El inbox muestra todas las categorías por defecto. Cada fila incluye un badge de moderación: Prospecto sin fondo adicional, Por revisar con fondo warning y Bloqueado con fondo rojo. El icono de filtros contiene las categorías y los estados de conversación; el icono de bloqueados alterna ese filtro dentro del mismo listado. Las políticas se reconcilian mediante eventos, reconexión y consultas periódicas.
 
 Tomar control crea una sesión de 120 segundos; escribir y enviar renueva el vencimiento. Abrir la conversación no lo renueva. La actividad se confirma por Socket.IO con respaldo HTTP; el servidor es la autoridad y una sesión vencida no puede enviar. Al liberar o vencer el control se evalúan los pendientes mediante IA, sin responder si el operador ya resolvió todo. Los escalamientos de la IA sin sesión manual no vencen automáticamente. Los envíos marcados `UNKNOWN` requieren revisión humana antes de reanudar automáticamente.
 
@@ -225,7 +227,7 @@ El frontend está configurado en su repositorio para Firebase Hosting (`conta-ma
 
 `OPENAI_TRANSCRIPTION_MODEL` debe contener el identificador del modelo, por ejemplo `gpt-transcribe`, no el nombre de la variable. Para evitar que esa equivocación rompa los audios, el backend usa el valor predeterminado si recibe literalmente el nombre de configuración. Una denegación real de acceso al modelo sigue requiriendo revisar la cuenta y el identificador configurado.
 
-Bloquear conserva siempre la protección local. Cuando Meta rechaza el bloqueo remoto, la API devuelve el resultado local con `remoteStatus: FAILED` y `warning`, y el panel muestra la restricción informada por Meta; no se presenta como un error interno 500 ni como un bloqueo remoto confirmado. Desbloquear conserva la protección si Meta no confirma la operación.
+Bloquear y desbloquear modifican únicamente la política interna. No requieren confirmación ni permisos de bloqueo de Meta. Los errores históricos de sincronización no impiden desbloquear y no se ofrecen reintentos remotos. El bloqueo detiene la IA; la atención manual conserva sus controles de sesión.
 
 Los PDF entrantes admiten redirecciones verificadas de las CDN de Meta y se suben a OpenAI con la extensión correspondiente a su tipo real. `POST /api/attachments/:id/retry` permite recuperar archivos fallidos sin reenviar mensajes al prospecto. Conserva la descarga del original aunque falle la transcripción o lectura de IA. El panel evita la página intermedia de ngrok y verifica que la respuesta de medios no sea HTML.
 
@@ -234,7 +236,7 @@ Las acciones de bloqueo están en los menús de opciones de la conversación y d
 
 ### Control de alcance del chat
 
-El modelo evalúa cada mensaje antes de la calificación. Una primera desviación genera un aviso; la insistencia silencia la IA hasta recibir una consulta pertinente. El estado persiste por conversación y no modifica el bloqueo de WhatsApp ni el control humano.
+El modelo evalúa cada mensaje antes de la calificación. Una primera desviación genera un aviso; la insistencia silencia la IA hasta recibir una consulta pertinente. El estado persiste por conversación y no modifica el bloqueo interno ni el control humano.
 
 Esta versión requiere la migración `20261119000000_conversation_scope` antes de iniciar el backend actualizado. Desde el repositorio del servidor:
 

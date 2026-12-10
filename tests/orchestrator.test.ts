@@ -95,6 +95,36 @@ test("control checked before processing queued batch", async () => {
   assert.equal(f.remote.requests.length, 0); assert.equal(f.effects.createdInquiries, 0); assert.equal(f.sent.length, 0);
 });
 
+test("internal block stores incoming text and media without invoking the model or sending replies", async () => {
+  const f = fixture();
+  f.orchestrator.automationAllowed = async () => false;
+  for (const incoming of [f.incoming('blocked-text'), { ...f.incoming('blocked-media'), messageType: 'image' }]) {
+    assert.equal((await f.orchestrator.processIncoming(f.provider, incoming)).replyText, 'automation_paused');
+  }
+  assert.equal(f.messages.length, 2);
+  assert.equal(f.remote.requests.length, 0);
+  assert.equal(f.effects.createdInquiries, 0);
+  assert.equal(f.sent.length, 0);
+});
+
+test("block and unblock during generation invalidate the old turn while allowing a new message", async () => {
+  const f = fixture();
+  const invalidated = new Set<string>();
+  f.orchestrator.automationAllowed = async (_waId, messageId) => !invalidated.has(messageId);
+  f.remote.setGeneration(async () => {
+    for (const message of f.messages) invalidated.add(message.id);
+    return response(finalOutput('COMPLETED', { fullName: 'Must not save' }), [{ name: 'updateInquiryFields', arguments: JSON.stringify({ mainNeed: 'Must not save' }), call_id: 'blocked-write' }]);
+  });
+  await f.orchestrator.processIncoming(f.provider, f.incoming('before-block'));
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.effects.fieldUpdates, 0);
+  assert.equal(f.effects.ownerTemplates, 0);
+  assert.equal(f.contact.fullName, 'Nombre Prueba');
+  f.remote.setGeneration(async () => response());
+  await f.orchestrator.processIncoming(f.provider, f.incoming('after-unblock'));
+  assert.equal(f.sent.length, 1);
+});
+
 test("incomplete response never reaches WhatsApp and does not replay the turn", async () => {
   const f = fixture(); f.remote.setGeneration(async () => ({ ...response(), status: "incomplete" }));
   await assert.rejects(f.orchestrator.processIncoming(f.provider, f.incoming("first")));

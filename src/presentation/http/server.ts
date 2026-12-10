@@ -128,7 +128,7 @@ realtimeServer.on('connection', socket => {
     void chatRuntime.activity(event.conversationId,event.controlSessionId).then(state=>ack({ok:true,expiresAt:state.control?.expiresAt.toISOString(),serverNow:state.serverNow})).catch(()=>ack({ok:false}));
   });
 });
-orchestratorService.automationAllowed = (waId) => chatRuntime.allowed(waId);
+orchestratorService.automationAllowed = (waId, messageId) => chatRuntime.allowed(waId, messageId);
 orchestratorService.scopeGate = (conversationId, messageId, shouldContinue) => chatRuntime.scopeGate(conversationId, messageId, shouldContinue);
 orchestratorService.attachmentContext = (id) => chatRuntime.attachmentContext(id);
 toolRouterService.readAttachment = (id, conversationId) => chatRuntime.readAttachment(id, conversationId);

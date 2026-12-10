@@ -20,11 +20,3 @@ export function trustedMediaUrl(value: string): URL {
  if(url.protocol!=='https:' || url.username || url.password || !['facebook.com','fbcdn.net','fbsbx.com','whatsapp.net'].some(domain=>url.hostname===domain || url.hostname.endsWith(`.${domain}`))) throw new Error('Meta devolvió una URL de medios no permitida');
  return url;
 }
-export function blockFailure(result: any): string | null {
- const failures=result.block_users?.failed_users ?? result.unblock_users?.failed_users ?? [];
- if (!failures.length && result.success !== false) return null;
- const error=failures[0]?.errors?.[0] ?? failures[0]?.error ?? result.error;
- const code=error?.error_code ?? error?.code;
- const message=error?.error_message ?? error?.message;
- return `Meta no confirmó la operación${code ? ` (código ${code})` : ''}${typeof message==='string' ? `: ${message.slice(0,400)}` : '. Puede requerir una interacción reciente o permisos adicionales.'}`;
-}

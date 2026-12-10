@@ -23,15 +23,18 @@ test("additive migrations preserve history and persist notification settings wit
     await rm(join(temp, "migrations/20261004000000_add_responses_memory"), { recursive: true });
     await rm(join(temp, "migrations/20261004010000_add_incoming_notifications"), { recursive: true });
     await rm(join(temp, "migrations/20261005000000_incoming_notification_cycles"), { recursive: true });
+    await rm(join(temp, "migrations/20261210000000_internal_blocking"), { recursive: true });
     const schema = (await readFile(join(temp, "schema.prisma"), "utf8"))
       .replace(/^.*openAiConversationId.*\n/m, "").replace(/^.*openAiSyncedAt.*\n/m, "")
       .replace(/^.*incomingNotifications.*\n/m, "")
       .replace(/^.*incomingNotification(?:Cycle|ClaimedCycle|ResetAt).*\n/gm, "")
+      .replace(/^.*automationResumeAfter.*\n/m, "")
       .replace(/\nenum IncomingNotificationTemplateMode \{[^}]*\}/, "")
       .replace(/\nmodel IncomingNotificationSettings \{[^}]*\}/, "")
       .replace(/\nmodel IncomingMessageNotification \{[^}]*\}/, "");
     await writeFile(join(temp, "schema.prisma"), schema);
     deploy(join(temp, "schema.prisma"));
+    await prisma.$executeRaw`INSERT INTO "NumberPolicy" ("waId", decision, "remoteStatus", "updatedAt") VALUES ('525555555555', 'BLOCKED', 'FAILED', now())`;
     await prisma.$executeRaw`INSERT INTO "Contact" (id, "waId", "fullName", "phoneE164", "updatedAt") VALUES ('legacy_contact', '525555555555', 'Prueba', '525555555555', now())`;
     await prisma.$executeRaw`INSERT INTO "Conversation" (id, "contactId", provider, "assistantThreadId", "updatedAt") VALUES ('legacy_conversation', 'legacy_contact', 'META', 'thread_preserved', now())`;
     await prisma.$executeRaw`INSERT INTO "Message" (id, "conversationId", direction, text, "rawPayload") VALUES ('legacy_message', 'legacy_conversation', 'IN', 'Historial preservado', '{}')`;
@@ -41,6 +44,10 @@ test("additive migrations preserve history and persist notification settings wit
     await prisma.$executeRaw`INSERT INTO "IncomingMessageNotification" (id, "messageId", recipient, status) VALUES ('legacy_alert', 'legacy_message', '525544444444', 'SENT')`;
     await prisma.$executeRaw`INSERT INTO "Inquiry" (id, folio, "contactId", "conversationId", status, "updatedAt") VALUES ('legacy_inquiry', 'CM-LEGACY', 'legacy_contact', 'legacy_conversation', 'QUALIFIED', now())`;
     deploy(resolve("prisma/schema.prisma"));
+    const blockedPolicy = await prisma.numberPolicy.findUniqueOrThrow({ where: { waId: '525555555555' } });
+    assert.equal(blockedPolicy.decision, 'BLOCKED');
+    assert.equal(blockedPolicy.remoteStatus, null);
+    assert.equal(blockedPolicy.automationResumeAfter, null);
     const conversation = await prisma.conversation.findUniqueOrThrow({ where: { id: "legacy_conversation" } });
     assert.equal(conversation.assistantThreadId, "thread_preserved");
     assert.equal(conversation.openAiConversationId, null);

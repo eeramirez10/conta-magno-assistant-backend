@@ -85,13 +85,13 @@ test('chat runtime persists moderation, attachments, single-use links and contro
    const missing=await prisma.chatAttachment.create({data:{messageId:received.messageId,name:'missing.ogg',mime:'audio/ogg',status:'READY',path:'/foreign/missing',transcript:'Conservada'}});
    assert.equal((await fetch(`${base}/api/attachments/${missing.id}/content?playback=1`,{headers:{Authorization:'Bearer test'}})).status,404);
    blockFails=true;
-   const result=await fetch(`${base}/api/conversations/${c.id}/policy`,{method:'POST',headers:{Authorization:'Bearer test','Content-Type':'application/json'},body:JSON.stringify({decision:'BLOCKED'})});assert.equal(result.status,200);assert.equal((await result.json() as any).data.remoteStatus,'FAILED');
+   const result=await fetch(`${base}/api/conversations/${c.id}/policy`,{method:'POST',headers:{Authorization:'Bearer test','Content-Type':'application/json'},body:JSON.stringify({decision:'BLOCKED'})});assert.equal(result.status,200);assert.equal((await result.json() as any).data.remoteStatus,null);
   }finally{await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()))}
-  blockFails=true;const blocked=await runtime.setPolicy('525511111111','BLOCKED');assert.equal(blocked.remoteStatus,'FAILED');assert.ok(blocked.warning);
+  blockFails=true;const blocked=await runtime.setPolicy('525511111111','BLOCKED');assert.equal(blocked.remoteStatus,null);assert.equal(blocked.warning,null);
   assert.equal(await runtime.allowed('525511111111'),false);
-  assert.equal((await runtime.state(c.id)).policy.remoteStatus,'FAILED');
+  assert.equal((await runtime.state(c.id)).policy.remoteStatus,null);
   const before=await prisma.chatJob.count();await runtime.ingest(incoming('blocked'));assert.equal(await prisma.chatJob.count(),before);
-  await assert.rejects(runtime.resolveLink(link.split('/').at(-1)!));
+  assert.equal((await runtime.resolveLink(link.split('/').at(-1)!)).mode,'DOWNLOAD');
   blockFails=false;await runtime.setPolicy('525511111111','BLOCKED');await runtime.setPolicy('525511111111','APPROVED');
   const fresh=await runtime.take(c.id);await assert.rejects(runtime.sendFiles(c.id,taken.control!.sessionId,[],'stale'));
   assert.notEqual(fresh.control!.sessionId,taken.control!.sessionId);
@@ -118,4 +118,98 @@ test('chat runtime persists moderation, attachments, single-use links and contro
   internal.ai.responses.create=aiCreate;
   await runtime.cleanup([c.id]);
  }finally{await prisma.$disconnect();await rm(directory,{recursive:true,force:true})}
+});
+
+test('internal blocks preserve manual access, cancel automation and wait for fresh messages across restarts', {skip:!url}, async()=>{
+ const parsed=new URL(url!);assert.equal(parsed.hostname,'127.0.0.1');assert.ok(parsed.pathname.endsWith('_test'));
+ process.env.DATABASE_URL=url!;
+ const {prisma}=await import('../src/infrastructure/database/prisma.js');
+ const {ChatRuntime}=await import('../src/infrastructure/chat/ChatRuntime.js');
+ const directory=await mkdtemp(join(tmpdir(),'conta-block-'));process.env.MEDIA_STORAGE_DIR=directory;
+ const waId='525522222222';let replies=0;let assessments=0;let manualSends=0;
+ const contacts:any={isDeleting:()=>false,withConversationActivity:async(_id:string,work:()=>Promise<any>)=>work(),upsert:async(d:any)=>prisma.contact.upsert({where:{waId:d.waId},update:{},create:{waId:d.waId,fullName:d.fullName,phoneE164:d.phoneE164}})};
+ const conversations:any={createOrGetActive:async(contactId:string)=>await prisma.conversation.findFirst({where:{contactId}})??prisma.conversation.create({data:{contactId,provider:'META'}}),takeHumanControl:async(id:string)=>prisma.conversation.update({where:{id},data:{stage:'PENDING_HUMAN'}})};
+ const makeRuntime=()=>{
+  const runtime=new ChatRuntime(conversations,contacts,{processSavedIncoming:async()=>{replies++}} as any,{sendTextMessage:async()=>{manualSends++;return{providerMessageId:`manual-${manualSends}`}}} as any,{conversationUpdated:()=>{}} as any,{notifyMessage:async()=>{}} as any);
+  (runtime as any).meta=async()=>{throw new Error('Unexpected Meta call')};
+  (runtime as any).assess=async()=>{assessments++;return{decision:'RELEVANT',reason:'synthetic',shouldReply:false,messageId:null}};
+  return runtime;
+ };
+ const runtime=makeRuntime();const internal=runtime as any;
+ const ingest=(id:string)=>runtime.ingest({entry:[{changes:[{value:{messages:[{id,from:waId,type:'text',text:{body:id}}]}}]}]});
+ try{
+  await ingest('queued-before-block');
+  const contact=await prisma.contact.findUniqueOrThrow({where:{waId}});
+  const c=await prisma.conversation.findFirstOrThrow({where:{contactId:contact.id}});
+  const oldMessage=await prisma.message.findUniqueOrThrow({where:{providerMessageId:'queued-before-block'}});
+  const taken=await runtime.take(c.id);
+  const result=await runtime.setPolicy(waId,'BLOCKED');assert.deepEqual(result,{decision:'BLOCKED',remoteStatus:null,warning:null});
+  assert.equal((await prisma.chatJob.findUniqueOrThrow({where:{id:'in:queued-before-block'}})).status,'CANCELLED');
+  await runtime.assertControl(c.id,taken.control!.sessionId);
+  await runtime.sendFiles(c.id,taken.control!.sessionId,[{buffer:Buffer.from('<invoice/>'),originalname:'manual.xml'}] as any,'Respuesta manual');
+  assert.equal(manualSends,1);
+  // Exercise the same authenticated HTTP guard and text service used by the inbox.
+  const {default:express}=await import('express');
+  const {chatCapabilitiesRouter}=await import('../src/presentation/http/routes/chatCapabilities.routes.js');
+  const {ConversationAdminController}=await import('../src/presentation/http/controllers/ConversationAdminController.js');
+  const {ConversationApplicationService}=await import('../src/application/services/ConversationApplicationService.js');
+  const {PrismaConversationRepository}=await import('../src/infrastructure/repositories/PrismaConversationRepository.js');
+  const {PrismaMessageRepository}=await import('../src/infrastructure/repositories/PrismaMessageRepository.js');
+  const {PrismaContactRepository}=await import('../src/infrastructure/repositories/PrismaContactRepository.js');
+  const {ConversationDomainService}=await import('../src/domain/services/ConversationDomainService.js');
+  const service=new ConversationApplicationService(new PrismaConversationRepository(),new PrismaMessageRepository(),new PrismaContactRepository(),{sendText:async()=>{manualSends++;return{id:'manual-text-test'}}} as any,new ConversationDomainService(),{conversationUpdated:()=>{},messageCreated:()=>{}} as any,{} as any);
+  const controller=new ConversationAdminController(service,{} as any);
+  const app=express();app.use(express.json());app.use(chatCapabilitiesRouter(runtime,{getAuthenticatedUser:async()=>({id:'test',username:'test'})} as any));
+  app.post('/api/conversations/:id/messages',(req,res,next)=>{void controller.sendMessage(req,res).catch(next)});
+  const server=app.listen(0,'127.0.0.1');await new Promise<void>(resolve=>server.once('listening',resolve));
+  try{
+   const port=(server.address() as {port:number}).port;
+   const response=await fetch(`http://127.0.0.1:${port}/api/conversations/${c.id}/messages`,{method:'POST',headers:{Authorization:'Bearer test','Content-Type':'application/json'},body:JSON.stringify({controlSessionId:taken.control!.sessionId,text:'Atención humana mientras la IA está bloqueada'})});
+   assert.equal(response.status,201);assert.equal((await response.json() as any).data.text,'Atención humana mientras la IA está bloqueada');
+   assert.equal(await runtime.allowed(waId),false);assert.equal(manualSends,2);
+  }finally{await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()))}
+  const before=await prisma.chatJob.count({where:{conversationId:c.id}});
+  await ingest('received-while-blocked');
+  await runtime.ingest({entry:[{changes:[{value:{messages:[{id:'blocked-document',from:waId,type:'document',document:{id:'blocked-media',filename:'blocked.pdf',mime_type:'application/pdf'}}]}}]}]});
+  assert.equal(await prisma.chatJob.count({where:{conversationId:c.id}}),before);
+  assert.equal((await runtime.state(c.id)).attachments.some(a=>a.name==='blocked.pdf'),true);
+  assert.equal(await runtime.allowed(waId),false);
+  assert.deepEqual(await runtime.readAttachment((await prisma.chatAttachment.findFirstOrThrow({where:{providerMediaId:'blocked-media'}})).id,c.id),[]);
+  await runtime.release(c.id,taken.control!.sessionId);
+  const jobs=await prisma.chatJob.count({where:{conversationId:c.id}});
+  // Historic failed synchronization does not prevent local unblock.
+  await prisma.numberPolicy.update({where:{waId},data:{remoteStatus:'FAILED',reason:'Old Meta error'}});
+  await runtime.setPolicy(waId,'APPROVED');
+  assert.equal(await prisma.chatJob.count({where:{conversationId:c.id}}),jobs);
+  assert.equal((await runtime.state(c.id)).policy.remoteStatus,null);
+  assert.equal(await runtime.allowed(waId,oldMessage.id),false);
+  const restarted=makeRuntime();
+  await (restarted as any).runJob({id:'old-inbound',conversationId:c.id,messageId:oldMessage.id,kind:'INBOUND'});
+  await (restarted as any).runJob({id:'resume-after-unblock',conversationId:c.id,messageId:null,kind:'RESUME',createdAt:new Date()});
+  assert.equal(assessments,0);assert.equal(replies,0);
+  await new Promise(resolve=>setTimeout(resolve,5));
+  await ingest('new-after-unblock');
+  const fresh=await prisma.chatJob.findUniqueOrThrow({where:{id:'in:new-after-unblock'}});
+  // A stale resume must not answer the new message in addition to its own job.
+  await (restarted as any).runJob({id:'old-resume',conversationId:c.id,messageId:null,kind:'RESUME',createdAt:oldMessage.createdAt});
+  assert.equal(replies,0);
+  await (restarted as any).runJob(fresh);assert.equal(replies,1);
+  // An old classification cannot turn an operator's block into REVIEW.
+  await runtime.setPolicy(waId,'AUTO');
+  await ingest('classification-race');
+  internal.assess=async()=>{assessments++;await runtime.setPolicy(waId,'BLOCKED');return{decision:'PROMOTION',reason:'late classification'}};
+  await internal.runJob(await prisma.chatJob.findUniqueOrThrow({where:{id:'in:classification-race'}}));
+  assert.equal((await runtime.state(c.id)).policy.decision,'BLOCKED');assert.equal(replies,1);
+  // A quick unblock also invalidates the in-flight classification result.
+  await runtime.setPolicy(waId,'AUTO');await new Promise(resolve=>setTimeout(resolve,5));await ingest('classification-unblock-race');
+  internal.assess=async()=>{assessments++;await runtime.setPolicy(waId,'BLOCKED');await runtime.setPolicy(waId,'APPROVED');return{decision:'PROMOTION',reason:'stale'}};
+  await internal.runJob(await prisma.chatJob.findUniqueOrThrow({where:{id:'in:classification-unblock-race'}}));
+  assert.equal((await runtime.state(c.id)).policy.decision,'APPROVED');assert.equal(replies,1);
+  await new Promise(resolve=>setTimeout(resolve,5));await ingest('needs-approval');
+  await prisma.numberPolicy.update({where:{waId},data:{decision:'REVIEW'}});
+  await runtime.setPolicy(waId,'APPROVED');
+  const approval=await prisma.chatJob.findUniqueOrThrow({where:{id:`approve:${c.id}`}});assert.equal(approval.status,'PENDING');
+  internal.assess=async()=>({shouldReply:true,messageId:(await prisma.message.findUniqueOrThrow({where:{providerMessageId:'needs-approval'}})).id});
+  await internal.runJob(approval);assert.equal(replies,2);
+ }finally{await prisma.message.deleteMany({where:{conversation:{contact:{waId}}}});await prisma.conversation.deleteMany({where:{contact:{waId}}});await prisma.contact.deleteMany({where:{waId}});await prisma.numberPolicy.deleteMany({where:{waId}});await prisma.$disconnect();await rm(directory,{recursive:true,force:true})}
 });

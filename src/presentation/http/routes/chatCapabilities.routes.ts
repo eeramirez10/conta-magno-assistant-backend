@@ -41,7 +41,7 @@ export function chatCapabilitiesRouter(runtime: ChatRuntime, auth: AuthApplicati
     res.json({ ok: true, url: await runtime.createLink(req.params.id, req.body.attachmentId) });
   }));
   router.post('/api/chat-policies/:waId', wrap(async(req: any,res: any) => { if (!/^[1-9][0-9]{7,14}$/.test(req.params.waId)) throw new Error('Número inválido'); const data=await runtime.setPolicy(req.params.waId, String(req.body.decision)); res.json({ok:true,data}); }));
-  router.get('/api/chat-policies', wrap(async(_req: any,res: any) => res.json({ ok: true, items: await prisma.numberPolicy.findMany({ orderBy: { updatedAt: 'desc' } }) })));
+  router.get('/api/chat-policies', wrap(async(_req: any,res: any) => res.json({ ok: true, items: (await prisma.numberPolicy.findMany({ orderBy: { updatedAt: 'desc' } })).map(item => ({ ...item, remoteStatus: null })) })));
   router.post('/api/conversations/:id/policy', wrap(async(req: any,res: any) => {
     const c = await prisma.conversation.findUniqueOrThrow({ where: { id: req.params.id }, include: { contact: true } });
     const data=await runtime.setPolicy(c.contact.waId, String(req.body.decision)); res.json({ ok: true,data });
