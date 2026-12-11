@@ -18,6 +18,7 @@ import type { IWhatsAppProvider, UnifiedIncomingMessage } from '../adapters/mess
 import type { IRealtimePublisher } from '../../application/ports/IRealtimePublisher.js';
 import type { IncomingNotificationApplicationService } from '../../application/services/IncomingNotificationApplicationService.js';
 import { logger } from '../logging/logger.js';
+import { lockIncomingNotificationCycle, reserveIncomingNotifications } from '../repositories/PrismaIncomingNotificationRepository.js';
 
 const execute = promisify(execFile);
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -45,6 +46,8 @@ export async function validateMedia(bytes: Buffer, filename: string, allowAudio:
 export class AttachmentUnavailableError extends Error {
   constructor() { super('El archivo ya no está disponible. Solicita que lo envíen nuevamente.'); }
 }
+
+type InboundJob = { id: string; conversationId: string; messageId: string | null; kind: string; createdAt?: Date };
 
 export class ChatRuntime {
   readonly storage = resolve(process.env.MEDIA_STORAGE_DIR || './storage/media');
@@ -92,7 +95,11 @@ export class ChatRuntime {
     await prisma.chatJob.updateMany({ where: { status: 'RUNNING' }, data: { status: 'FAILED', error: 'Proceso interrumpido: revisar antes de repetir' } });
     const expiryTimer = setInterval(() => { void prisma.chatControl.findMany({ where: { expiresAt: { lte: new Date() } } }).then(items => Promise.all(items.map(lease => this.finishLease(lease.conversationId, lease.sessionId, true)))).catch(() => logger.error('Control expiry failed')); }, 1000);
     expiryTimer.unref();
-    this.interval = setInterval(() => { void this.tick().catch(() => logger.error('Chat worker failed')); }, 1000);
+    this.interval = setInterval(() => {
+      void this.tick().catch(() => logger.error('Chat worker failed'));
+      void this.alerts.dispatchPending((id, work) => this.contacts.withConversationActivity(id, work))
+        .catch(() => logger.error('Incoming WhatsApp notification worker failed'));
+    }, 1000);
     this.interval.unref();
   }
   async allowed(waId: string, messageId?: string) {
@@ -162,19 +169,31 @@ export class ChatRuntime {
       if (!incoming.id || !incoming.from) continue;
       if (await prisma.message.findUnique({ where: { providerMessageId: incoming.id } })) continue;
       const contact = await this.contacts.upsert({ waId: incoming.from, fullName: 'Prospecto Conta Magno', phoneE164: incoming.from } as any);
-      const c = await this.conversations.createOrGetActive(contact.id, 'META');
       const media = incoming[incoming.type];
+      const profiles = change.value.contacts;
+      const profileName = Array.isArray(profiles) ? profiles.find(item => item?.wa_id === incoming.from)?.profile?.name : undefined;
       try {
-        await prisma.$transaction(async tx => {
-          const blocked = (await tx.numberPolicy.findUnique({ where: { waId: contact.waId } }))?.decision === 'BLOCKED';
+        const conversationId = await prisma.$transaction(async tx => {
+          const cycle = await lockIncomingNotificationCycle(tx, contact.id);
+          if (await tx.message.findUnique({ where: { providerMessageId: incoming.id } })) return null;
+          const c = await tx.conversation.findFirst({
+            where: { contactId: contact.id, status: 'OPEN' }, orderBy: { updatedAt: 'desc' }
+          }) ?? await tx.conversation.create({ data: { contactId: contact.id, provider: 'META' } });
+          const policy = await tx.numberPolicy.findUnique({ where: { waId: contact.waId } });
+          const decision = policy?.decision ?? 'AUTO';
+          const blocked = decision === 'BLOCKED';
           const message = await tx.message.create({ data: { conversationId: c.id, direction: 'IN', providerMessageId: incoming.id,
-            text: incoming.text?.body ?? media?.caption ?? '', rawPayload: { metaMessage: incoming, automationIgnored: blocked }, incomingNotificationCycle: (await tx.contact.findUniqueOrThrow({ where: { id: contact.id } })).incomingNotificationCycle } });
+            text: incoming.text?.body ?? media?.caption ?? '', rawPayload: { metaMessage: incoming, automationIgnored: blocked }, incomingNotificationCycle: cycle } });
           if (media?.id) await tx.chatAttachment.create({ data: { messageId: message.id, name: media.filename ?? `${incoming.type}-${media.id}`, mime: media.mime_type ?? 'application/octet-stream', providerMediaId: media.id } });
+          await reserveIncomingNotifications(tx, message, contact, typeof profileName === 'string' ? profileName : contact.fullName, decision === 'AUTO');
           if (!blocked) await tx.chatJob.create({ data: { id: `in:${incoming.id}`, conversationId: c.id, messageId: message.id, kind: 'INBOUND' } });
           await tx.conversation.update({ where: { id: c.id }, data: { updatedAt: message.createdAt } });
+          return c.id;
         });
-      } catch (error: any) { if (error.code !== 'P2002') throw error; }
-      this.realtime.conversationUpdated(c.id);
+        if (conversationId) this.realtime.conversationUpdated(conversationId);
+      } catch (error: any) {
+        if (error.code !== 'P2002' || !await prisma.message.findUnique({ where: { providerMessageId: incoming.id } })) throw error;
+      }
     }
   }
   private async meta(path: string, init: RequestInit = {}) {
@@ -191,7 +210,12 @@ export class ChatRuntime {
       await tx.numberPolicy.upsert({ where: { waId }, create: { waId, decision, automationResumeAfter: boundary }, update: { decision, reason: null, remoteStatus: null, automationResumeAfter: boundary } });
       const items = await tx.conversation.findMany({ where: { contact: { waId } } });
       if (decision === 'BLOCKED') {
-        await tx.chatJob.updateMany({ where: { conversationId: { in: items.map(c => c.id) }, status: 'PENDING' }, data: { status: 'CANCELLED' } });
+        const conversationIds = items.map(c => c.id);
+        await tx.chatJob.updateMany({ where: { conversationId: { in: conversationIds }, status: 'PENDING' }, data: { status: 'CANCELLED' } });
+        await tx.incomingMessageNotification.updateMany({
+          where: { status: 'WAITING', message: { conversationId: { in: conversationIds } } },
+          data: { status: 'PENDING' }
+        });
       } else if (decision === 'APPROVED' && previous?.decision === 'REVIEW') {
         for (const c of items) await tx.chatJob.upsert({ where: { id: `approve:${c.id}` }, create: { id: `approve:${c.id}`, conversationId: c.id, kind: 'RESUME' }, update: { status: 'PENDING' } });
       }
@@ -318,7 +342,24 @@ export class ChatRuntime {
       }
     } finally { this.working = false; }
   }
-  private async runJob(job: { id: string; conversationId: string; messageId: string | null; kind: string; createdAt?: Date }) {
+  private async runJob(job: InboundJob) {
+    let messageId = job.kind === 'INBOUND' ? job.messageId : null;
+    const releaseNotice = async () => {
+      if (!messageId) return;
+      await prisma.incomingMessageNotification.updateMany({
+        where: { messageId, status: 'WAITING' },
+        data: { status: 'PENDING' }
+      });
+      messageId = null;
+    };
+    try {
+      await this.runAutomationJob(job, releaseNotice);
+    } finally {
+      await releaseNotice();
+    }
+  }
+
+  private async runAutomationJob(job: InboundJob, releaseNotice: () => Promise<void>) {
     const c = await prisma.conversation.findUnique({ where: { id: job.conversationId }, include: { contact: true } });
     if (!c || this.contacts.isDeleting(c.contactId)) return;
     const policy = await prisma.numberPolicy.upsert({ where: { waId: c.contact.waId }, create: { waId: c.contact.waId }, update: {} });
@@ -351,7 +392,7 @@ export class ChatRuntime {
     }
     if (!await mayContinue()) return;
     this.realtime.conversationUpdated(c.id);
-    if (job.kind === 'INBOUND' && current) await this.alerts.notifyMessage({ messageId: current.id, senderWaId: c.contact.waId, senderName: c.contact.fullName });
+    await releaseNotice();
     if (c.stage === 'PENDING_HUMAN' || !await mayContinue()) return;
     let pending = current;
     if (job.kind === 'RESUME' && messages.some(m => (m.rawPayload as any)?.deliveryStatus === 'UNKNOWN')) {

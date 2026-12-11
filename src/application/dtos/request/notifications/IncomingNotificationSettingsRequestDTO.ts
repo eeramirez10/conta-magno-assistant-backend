@@ -1,4 +1,4 @@
-import { IncomingNotificationSettings } from "../../../../domain/repositories/IIncomingNotificationRepository.js";
+import { IncomingNotificationSettings, NotificationRecipient } from "../../../../domain/repositories/IIncomingNotificationRepository.js";
 import { RequestValidator, ValidationTuple } from "../tools/_base.js";
 
 export function normalizeNotificationPhone(value: string): string {
@@ -8,21 +8,30 @@ export function normalizeNotificationPhone(value: string): string {
   return digits;
 }
 
+export function validNotificationPhone(phone: string): boolean {
+  return /^[1-9]\d{7,14}$/.test(phone);
+}
+
 export class IncomingNotificationSettingsRequestDTO {
   public static validate(payload: unknown): ValidationTuple<IncomingNotificationSettings> {
     if (!RequestValidator.isObject(payload) || !Array.isArray(payload.recipients)) {
-      return ["recipients debe ser una lista de números"];
+      return ["recipients debe ser una lista de destinatarios"];
     }
     if (payload.recipients.length > 10) return ["Puedes configurar hasta 10 números destinatarios"];
-    const recipients: string[] = [];
+
+    const recipients = new Map<string, NotificationRecipient>();
     for (const value of payload.recipients) {
-      if (typeof value !== "string" || !/^\+?[\d\s().-]+$/.test(value.trim())) {
+      if (!RequestValidator.isObject(value) || typeof value.phone !== "string" || !/^\+?[\d\s().-]+$/.test(value.phone.trim())) {
         return ["Cada destinatario debe ser un número de WhatsApp con código de país"];
       }
-      const phone = normalizeNotificationPhone(value);
-      if (!/^[1-9]\d{7,14}$/.test(phone)) return ["Los números deben incluir el código de país y tener entre 8 y 15 dígitos"];
-      if (!recipients.includes(phone)) recipients.push(phone);
+      const phone = normalizeNotificationPhone(value.phone);
+      if (!validNotificationPhone(phone)) return ["Los números deben incluir el código de país y tener entre 8 y 15 dígitos"];
+      if (typeof value.firstMessage !== "boolean" || typeof value.newProspect !== "boolean") {
+        return ["Configura ambos avisos para cada número destinatario"];
+      }
+      if (recipients.has(phone)) return ["Cada número destinatario debe aparecer una sola vez"];
+      recipients.set(phone, { phone, firstMessage: value.firstMessage, newProspect: value.newProspect });
     }
-    return [undefined, { recipients }];
+    return [undefined, { recipients: [...recipients.values()] }];
   }
 }

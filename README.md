@@ -90,32 +90,25 @@ Para los demás servicios se conserva:
 
 `SCHEDULING` permanece en el enum y en los datos históricos, pero se excluye del esquema de salida y de las funciones activas. El router rechaza `listAvailableSlots` y `createTentativeAppointment` y no ejecuta reservas. Los registros históricos pueden continuar en etapas activas sin eliminar sus citas anteriores. Se conservan el control humano, la memoria, los contratos REST y Socket.IO y las protecciones de conversaciones completadas. Estos cambios no requieren columnas ni migraciones.
 
-## Avisos de mensajes entrantes por WhatsApp
+## Avisos de WhatsApp
 
-La plantilla aprobada para los avisos es `nombre_aviso_mensaje_recibido`. Se configura desde el entorno del backend; el panel **Settings / Configuración** permite únicamente guardar hasta 10 números destinatarios y enviar una prueba. Con números guardados, los avisos están activos. Guardar una lista vacía los desactiva. La configuración se conserva en PostgreSQL y sobrevive a reinicios.
+En **Settings / Configuración**, agrega los números del equipo con código de país y guarda sus preferencias. Cada número tiene dos interruptores independientes. Los números nuevos empiezan con **Primer mensaje** activo. El panel permite guardar hasta 10 destinatarios.
 
-En el `.env` que utiliza producción añade:
+- **Nuevo prospecto** avisa al completar la calificación automática con los datos requeridos. Usa la plantilla configurada en `META_OWNER_LEAD_TEMPLATE_NAME` y `META_OWNER_LEAD_TEMPLATE_LANG`. Sus seis parámetros de cuerpo son, en orden, el folio, el nombre, el WhatsApp, el correo, la necesidad y el plan recomendado. Cada solicitud puede generar un intento por destinatario.
+- **Primer mensaje** guarda un aviso al recibir el primer mensaje de cada contacto y ciclo. El aviso espera el estado del inbox. Envía `Estado · Nombre del contacto` seguido del número de WhatsApp con código de país en los dos parámetros de cuerpo. El estado es **Prospecto**, **Por revisar** o **Bloqueado**. Funciona con texto y archivos, durante control humano y bajo bloqueo de IA. El remitente se excluye. La primera calificación o cierre de una solicitud habilita el siguiente ciclo.
+
+Ambas plantillas requieren las credenciales de Meta existentes. Para **Primer mensaje**, conserva la plantilla aprobada y su idioma exacto:
 
 ```env
 META_INCOMING_MESSAGE_TEMPLATE_NAME="nombre_aviso_mensaje_recibido"
 META_INCOMING_MESSAGE_TEMPLATE_LANG="es_MX"
 ```
 
-El idioma debe coincidir exactamente con la aprobación de Meta: `es_MX` para Español (México), `es` para Español genérico. El valor preparado es `es_MX`, según la guía inicial. También se necesitan las credenciales existentes `META_WHATSAPP_TOKEN` y `META_WHATSAPP_PHONE_NUMBER_ID`; conserva sus valores actuales. Docker Compose lee `.env`. Los scripts locales de desarrollo y producción copian `.env.development` y `.env.production` a `.env`, respectivamente, por lo que las dos variables se incluyen también en esos archivos. `.env.example` contiene el ejemplo sin credenciales.
+Al actualizar, ejecuta la migración de preferencias antes de iniciar el backend. Los destinatarios existentes conservan **Primer mensaje**. El backend importa una vez `ADMIN_WHATSAPP_TO` con **Nuevo prospecto** activo y conserva los intentos históricos de calificación. Si la instalación ya tenía diez números y un destinatario de calificación distinto, los once se conservan durante la actualización. Para guardar cambios en ese caso, quita un destinatario. Mantén la variable disponible durante la actualización.
 
-El aviso envía exactamente dos parámetros de cuerpo, en orden: **nombre del contacto** (`{{1}}`) y **WhatsApp con código de país** (`{{2}}`). El nombre, idioma y formato se toman del backend; la configuración anterior de plantilla propia o de solicitud en PostgreSQL y los campos enviados por clientes antiguos no pueden sustituir la plantilla del entorno. La plantilla de solicitud de prospecto completado sigue siendo independiente y usa las variables existentes `META_OWNER_LEAD_TEMPLATE_NAME` y `META_OWNER_LEAD_TEMPLATE_LANG`.
+Para probar, guarda las preferencias, selecciona el aviso y pulsa **Enviar prueba**. Se envía un WhatsApp con datos ficticios a los números guardados que tienen activo ese aviso. Guardar preferencias no genera envíos. Las pruebas no crean contactos, solicitudes ni ciclos.
 
-Se genera **un solo aviso inicial por contacto y ciclo**, enviado a los destinatarios configurados. Los siguientes mensajes del mismo contacto no generan otro aviso. Cuando un inquiry se marca por primera vez como `QUALIFIED` o `CLOSED` (también al completar la calificación automática), se habilita el siguiente ciclo: el primer mensaje posterior podrá generar otro aviso. Guardar repetidamente esos estados, pasar de `QUALIFIED` a `CLOSED`, tomar/liberar control humano o borrar/restaurar destinatarios no reinicia el ciclo.
-
-El aviso funciona con texto y archivos y durante control humano. Se envía junto al procesamiento de la IA: un fallo de envío no impide que responda. El remitente se excluye si está entre los destinatarios. Los estados de entrega de WhatsApp y las respuestas salientes no generan avisos. No se reenvía el texto del cliente.
-
-El ciclo y su consumo se guardan en `Contact` y se reclaman de forma atómica; cada mensaje entrante guarda el ciclo en que llegó. Los mensajes simultáneos generan un solo aviso y el trabajo retrasado de un ciclo antiguo no consume el siguiente. El primer cambio a calificado/completado se registra en `Inquiry.incomingNotificationResetAt` y reinicia el ciclo en la misma transacción.
-
-Los intentos se registran en `IncomingMessageNotification`, con restricción única por mensaje y destinatario y estados `PENDING`, `SENT` o `FAILED`. `SENT` significa aceptación por Meta y un ID devuelto, no entrega al teléfono. Se hace un intento por ciclo sin reenvíos automáticos. Los logs incluyen IDs locales, tipo de error y código de Meta cuando está disponible, sin texto del cliente ni números destinatarios. La eliminación de un contacto espera sus avisos en curso y borra estos registros al eliminar sus mensajes; los números globales se conservan.
-
-Para probar, guarda los números con código de país (México: +52 y los 10 dígitos), uno por línea, y pulsa **Enviar prueba**. Se envía un WhatsApp real a todos los destinatarios guardados con el nombre “Contacto de prueba” y un número ficticio; no crea contactos, inquiries ni conversaciones y no consume ningún ciclo. Comprueba la recepción en los teléfonos.
-
-Este ajuste no requiere una migración adicional si ya se aplicaron las migraciones de memoria, notificaciones y ciclos. Para desplegar, descarga los cambios, añade las variables al `.env` del servidor, reconstruye/recrea el backend y publica el frontend actualizado. Los campos antiguos de plantilla y activación se conservan en la base como históricos; la activación efectiva depende de que haya destinatarios guardados.
+Los avisos iniciales y los intentos de calificación se registran en PostgreSQL. El registro de envío indica que Meta devolvió un ID de mensaje. Los webhooks repetidos y los intentos que ya habían comenzado no vuelven a enviarse automáticamente.
 
 ## Verificación
 
@@ -127,7 +120,7 @@ pnpm exec prisma validate
 
 Las pruebas simuladas cubren memoria nueva/importada, turnos sin duplicados, mensajes humanos y concurrentes, funciones, argumentos inválidos, límite de rondas, respuestas incompletas/rechazadas, cierre, control humano y limpieza remota previa a la eliminación local. No utilizan OpenAI ni envían WhatsApp.
 
-Las pruebas de avisos verifican números, autenticación, duplicados, errores por destinatario, control humano, archivos y que una notificación lenta o fallida no bloquee la respuesta de la IA. También cubren un aviso por ciclo, persistencia al reiniciar, trabajo retrasado, activación al guardar números y la plantilla fija de dos variables, incluyendo configuraciones históricas que intenten sustituirla. La prueba de PostgreSQL comprueba la actualización desde avisos anteriores, reinicios de ciclo por calificación manual/automática, números persistidos, campos históricos ignorados, restricciones únicas y limpieza por cascada.
+Las pruebas cubren las cuatro combinaciones de preferencias, el envío de pruebas por tipo, las tres etiquetas de moderación, los archivos y los webhooks repetidos. Con PostgreSQL local también verifican la importación de destinatarios, los cambios de ciclo, las restricciones únicas y la limpieza al eliminar un contacto.
 
 Para probar la migración con registros existentes, crea una base PostgreSQL local **vacía y desechable**, cuyo nombre termine en `_test`, y ejecuta:
 

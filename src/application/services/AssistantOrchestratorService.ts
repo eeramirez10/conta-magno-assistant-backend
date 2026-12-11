@@ -16,7 +16,6 @@ import { InquiryApplicationService } from "./InquiryApplicationService.js";
 import { NotificationApplicationService } from "./NotificationApplicationService.js";
 import { AssistantToolRouterService } from "./AssistantToolRouterService.js";
 import { Inquiry } from "../../domain/entities/Inquiry.js";
-import { IncomingNotificationApplicationService } from "./IncomingNotificationApplicationService.js";
 import { contaMagnoCommercialCatalog } from "../catalog/contaMagnoCommercialCatalog.js";
 
 type PendingIncomingItem = {
@@ -41,8 +40,7 @@ export class AssistantOrchestratorService {
     private readonly conversationService: ConversationApplicationService,
     private readonly inquiryService: InquiryApplicationService,
     private readonly notificationService: NotificationApplicationService,
-    private readonly toolRouterService: AssistantToolRouterService,
-    private readonly incomingNotifications: Pick<IncomingNotificationApplicationService, "notifyMessage">
+    private readonly toolRouterService: AssistantToolRouterService
   ) { }
 
   public scopeGate?: (conversationId: string, messageId: string, shouldContinue: () => Promise<boolean>) => Promise<{ proceed: boolean; replyText: string | null }>;
@@ -96,52 +94,43 @@ export class AssistantOrchestratorService {
       if (!message) return { ok: true, replyText: "duplicate_ignored", folio: "DUPLICATE" };
       if (this.automationAllowed && !await this.automationAllowed(incoming.waId, message.id)) return { ok: true, replyText: "automation_paused", folio: "PAUSED" };
 
-      // Start the alert alongside the assistant; keep it inside the contact activity
-      // so deletion waits until its delivery records have settled.
-      const notification = this.incomingNotifications.notifyMessage({
-        messageId: message.id, senderWaId: incoming.waId, senderName: contact.fullName
-      });
-      try {
-        if (humanControlActive) return { ok: true, replyText: "human_control_active", folio: "HUMAN" };
-        if (this.isUnsupportedIncomingMessage(incoming)) {
-          return await this.handleUnsupportedIncomingMessage(provider, conversation.id, incoming, message.id);
-        }
-
-        const queue = this.getQueueState(conversation.id);
-
-        queue.pending.push({ provider, incoming, messageId: message.id });
-
-        if (queue.isProcessing) {
-          return { ok: true, replyText: "queued_while_busy", folio: "QUEUED" };
-        }
-
-        queue.isProcessing = true;
-        let firstResult: { ok: boolean; replyText: string; folio: string } | null = null;
-
-        try {
-          while (queue.pending.length > 0) {
-            await this.waitForQueueWindow();
-            const currentBatch = queue.pending.splice(0);
-            if (currentBatch.length === 0) {
-              continue;
-            }
-
-            const batchResult = await this.processBatch(conversation.id, contact.id, currentBatch);
-            if (!firstResult) {
-              firstResult = batchResult;
-            }
-          }
-        } finally {
-          queue.isProcessing = false;
-          if (queue.pending.length === 0) {
-            AssistantOrchestratorService.queueByConversationId.delete(conversation.id);
-          }
-        }
-
-        return firstResult ?? { ok: true, replyText: "duplicate_ignored", folio: "DUPLICATE" };
-      } finally {
-        await notification;
+      if (humanControlActive) return { ok: true, replyText: "human_control_active", folio: "HUMAN" };
+      if (this.isUnsupportedIncomingMessage(incoming)) {
+        return await this.handleUnsupportedIncomingMessage(provider, conversation.id, incoming, message.id);
       }
+
+      const queue = this.getQueueState(conversation.id);
+
+      queue.pending.push({ provider, incoming, messageId: message.id });
+
+      if (queue.isProcessing) {
+        return { ok: true, replyText: "queued_while_busy", folio: "QUEUED" };
+      }
+
+      queue.isProcessing = true;
+      let firstResult: { ok: boolean; replyText: string; folio: string } | null = null;
+
+      try {
+        while (queue.pending.length > 0) {
+          await this.waitForQueueWindow();
+          const currentBatch = queue.pending.splice(0);
+          if (currentBatch.length === 0) {
+            continue;
+          }
+
+          const batchResult = await this.processBatch(conversation.id, contact.id, currentBatch);
+          if (!firstResult) {
+            firstResult = batchResult;
+          }
+        }
+      } finally {
+        queue.isProcessing = false;
+        if (queue.pending.length === 0) {
+          AssistantOrchestratorService.queueByConversationId.delete(conversation.id);
+        }
+      }
+
+      return firstResult ?? { ok: true, replyText: "duplicate_ignored", folio: "DUPLICATE" };
     });
   }
 

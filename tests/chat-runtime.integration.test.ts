@@ -11,10 +11,10 @@ test('chat runtime persists moderation, attachments, single-use links and contro
  const {prisma}=await import('../src/infrastructure/database/prisma.js');
  const {ChatRuntime}=await import('../src/infrastructure/chat/ChatRuntime.js');
  const directory=await mkdtemp(join(tmpdir(),'conta-chat-'));process.env.MEDIA_STORAGE_DIR=directory;
- let disposition='RELEVANT';let replies=0;let notices=0;let blockFails=false;
+ let disposition='RELEVANT';let replies=0;let blockFails=false;
  const contacts:any={isDeleting:()=>false,withConversationActivity:async(_id:string,work:()=>Promise<any>)=>work(),upsert:async(d:any)=>prisma.contact.upsert({where:{waId:d.waId},update:{},create:{waId:d.waId,fullName:d.fullName,phoneE164:d.phoneE164}})};
  const conversations:any={createOrGetActive:async(contactId:string)=>await prisma.conversation.findFirst({where:{contactId}})??prisma.conversation.create({data:{contactId,provider:'META'}}),takeHumanControl:async(id:string)=>prisma.conversation.update({where:{id},data:{stage:'PENDING_HUMAN'}})};
- const runtime=new ChatRuntime(conversations,contacts,{processSavedIncoming:async()=>{replies++}} as any,{sendTextMessage:async()=>({providerMessageId:'out-test'})} as any,{conversationUpdated:()=>{}} as any,{notifyMessage:async()=>{notices++}} as any);
+ const runtime=new ChatRuntime(conversations,contacts,{processSavedIncoming:async()=>{replies++}} as any,{sendTextMessage:async()=>({providerMessageId:'out-test'})} as any,{conversationUpdated:()=>{}} as any,{} as any);
  const internal=runtime as any;
  internal.ai={responses:{create:async(p:any)=>({status:'completed',output_text:JSON.stringify(p.instructions.startsWith('Clasifica')?{decision:disposition,reason:'synthetic'}:{shouldReply:false,messageId:null})})},files:{create:async()=>({id:'file-test'}),delete:async()=>{}}};
  internal.meta=async()=>{if(blockFails)throw new Error('Meta rejected');return {success:true}};
@@ -23,10 +23,10 @@ test('chat runtime persists moderation, attachments, single-use links and contro
   await mkdir(directory,{recursive:true});
   await runtime.ingest(incoming('first'));await runtime.ingest(incoming('first'));
   assert.equal(await prisma.message.count(),1);
-  await internal.tick();assert.equal(replies,1);assert.equal(notices,1);
+  await internal.tick();assert.equal(replies,1);
   const c=await prisma.conversation.findFirstOrThrow();
   disposition='PROMOTION';await runtime.ingest(incoming('ad','Publicidad de prueba'));await internal.tick();
-  assert.equal((await runtime.state(c.id)).policy.decision,'REVIEW');assert.equal(replies,1);assert.equal(notices,1);
+  assert.equal((await runtime.state(c.id)).policy.decision,'REVIEW');assert.equal(replies,1);
   await runtime.setPolicy('525511111111','APPROVED');await internal.tick();
   const taken=await runtime.take(c.id);assert.ok(taken.control);
   await assert.rejects(runtime.activity(c.id,'stale-session'));
@@ -130,7 +130,7 @@ test('internal blocks preserve manual access, cancel automation and wait for fre
  const contacts:any={isDeleting:()=>false,withConversationActivity:async(_id:string,work:()=>Promise<any>)=>work(),upsert:async(d:any)=>prisma.contact.upsert({where:{waId:d.waId},update:{},create:{waId:d.waId,fullName:d.fullName,phoneE164:d.phoneE164}})};
  const conversations:any={createOrGetActive:async(contactId:string)=>await prisma.conversation.findFirst({where:{contactId}})??prisma.conversation.create({data:{contactId,provider:'META'}}),takeHumanControl:async(id:string)=>prisma.conversation.update({where:{id},data:{stage:'PENDING_HUMAN'}})};
  const makeRuntime=()=>{
-  const runtime=new ChatRuntime(conversations,contacts,{processSavedIncoming:async()=>{replies++}} as any,{sendTextMessage:async()=>{manualSends++;return{providerMessageId:`manual-${manualSends}`}}} as any,{conversationUpdated:()=>{}} as any,{notifyMessage:async()=>{}} as any);
+  const runtime=new ChatRuntime(conversations,contacts,{processSavedIncoming:async()=>{replies++}} as any,{sendTextMessage:async()=>{manualSends++;return{providerMessageId:`manual-${manualSends}`}}} as any,{conversationUpdated:()=>{}} as any,{} as any);
   (runtime as any).meta=async()=>{throw new Error('Unexpected Meta call')};
   (runtime as any).assess=async()=>{assessments++;return{decision:'RELEVANT',reason:'synthetic',shouldReply:false,messageId:null}};
   return runtime;
@@ -212,4 +212,145 @@ test('internal blocks preserve manual access, cancel automation and wait for fre
   internal.assess=async()=>({shouldReply:true,messageId:(await prisma.message.findUniqueOrThrow({where:{providerMessageId:'needs-approval'}})).id});
   await internal.runJob(approval);assert.equal(replies,2);
  }finally{await prisma.message.deleteMany({where:{conversation:{contact:{waId}}}});await prisma.conversation.deleteMany({where:{contact:{waId}}});await prisma.contact.deleteMany({where:{waId}});await prisma.numberPolicy.deleteMany({where:{waId}});await prisma.$disconnect();await rm(directory,{recursive:true,force:true})}
+});
+
+test("WhatsApp notifications persist on ingestion and follow inbox moderation, cycles and recipient preferences", { skip: !url }, async () => {
+  process.env.DATABASE_URL = url!;
+  const { prisma } = await import("../src/infrastructure/database/prisma.js");
+  const { ChatRuntime } = await import("../src/infrastructure/chat/ChatRuntime.js");
+  const { PrismaContactRepository } = await import("../src/infrastructure/repositories/PrismaContactRepository.js");
+  const { PrismaInquiryRepository } = await import("../src/infrastructure/repositories/PrismaInquiryRepository.js");
+  const { PrismaIncomingNotificationRepository } = await import("../src/infrastructure/repositories/PrismaIncomingNotificationRepository.js");
+  const { PrismaNotificationRepository } = await import("../src/infrastructure/repositories/PrismaNotificationRepository.js");
+  const { IncomingNotificationApplicationService } = await import("../src/application/services/IncomingNotificationApplicationService.js");
+  const { NotificationApplicationService } = await import("../src/application/services/NotificationApplicationService.js");
+  const { InquiryStatus } = await import("../src/domain/enums/InquiryStatus.js");
+  const recipients = [
+    { phone: "525500000001", firstMessage: true, newProspect: true },
+    { phone: "525500000002", firstMessage: true, newProspect: false },
+    { phone: "525500000003", firstMessage: false, newProspect: true },
+    { phone: "525500000004", firstMessage: false, newProspect: false }
+  ];
+  const reviewWaId = "525500000005";
+  const blockedWaId = "525500000006";
+  const autoWaId = "5215500000002";
+  const interruptedWaId = "525500000007";
+  const phones = [reviewWaId, blockedWaId, autoWaId, interruptedWaId];
+  const sent: Array<{ toWaId: string; templateName: string; bodyParameters: string[] }> = [];
+  const replies: string[] = [];
+  const assessments: string[] = [];
+  let decision = "RELEVANT";
+  const repo = new PrismaIncomingNotificationRepository("");
+  const alerts = new IncomingNotificationApplicationService(repo, {
+    sendTemplate: async (payload) => { sent.push(payload); return { id: `wamid-${sent.length}` }; }
+  }, () => true, (type) => ({ name: type === "firstMessage" ? "aviso_mensaje" : "aviso_calificacion", languageCode: "es_MX" }));
+  const leadNotifications = new NotificationApplicationService(new PrismaNotificationRepository(), {} as any, {} as any, alerts);
+  const contacts = {
+    upsert: async (data: { waId: string; fullName: string; phoneE164: string }) =>
+      prisma.contact.upsert({ where: { waId: data.waId }, create: data, update: {} }),
+    isDeleting: () => false,
+    withConversationActivity: async (_id: string, work: () => Promise<void>) => work()
+  };
+  const runtime = new ChatRuntime({} as any, contacts as any, {
+    processSavedIncoming: async (_provider: unknown, incoming: { waId: string }) => { replies.push(incoming.waId); }
+  } as any, {} as any, { conversationUpdated: () => {} } as any, alerts);
+  const internal = runtime as any;
+  internal.assess = async (_instructions: string, context: Array<{text?: string}>) => {
+    assessments.push(context[0].text ?? "");
+    return { decision, reason: "synthetic" };
+  };
+  const drain = () => alerts.dispatchPending(contacts.withConversationActivity);
+  const incoming = (id: string, waId: string, name: string, document = false) => ({
+    entry: [{ changes: [{ value: {
+      contacts: [{ wa_id: waId, profile: { name } }],
+      messages: [{ id, from: waId, ...(document
+        ? { type: "document", document: { id: `media-${id}`, filename: "archivo.pdf", mime_type: "application/pdf" } }
+        : { type: "text", text: { body: "Mensaje de prueba" } }) }]
+    } }] }]
+  });
+  const getMessage = (providerMessageId: string) => prisma.message.findUniqueOrThrow({ where: { providerMessageId }, include: {
+    incomingNotifications: true, attachments: true, conversation: true
+  } });
+  const run = async (id: string) => internal.runJob(await prisma.chatJob.findUniqueOrThrow({ where: { id: `in:${id}` } }));
+
+  try {
+    await repo.saveSettings({ recipients });
+    await drain();
+    assert.equal(sent.length, 0);
+
+    const duplicate = incoming("notice-auto", autoWaId, "Rebeca Ríos");
+    await Promise.all([runtime.ingest(duplicate), runtime.ingest(duplicate)]);
+    const auto = await getMessage("notice-auto");
+    assert.equal(await prisma.conversation.count({ where: { contactId: auto.conversation.contactId } }), 1);
+    assert.deepEqual(auto.incomingNotifications.map(({ recipient, status }) => [recipient, status]), [["525500000001", "WAITING"]]);
+    await drain();
+    assert.equal(sent.length, 0);
+    await run("notice-auto");
+    await drain();
+    assert.deepEqual(sent.map(({ toWaId, bodyParameters }) => [toWaId, bodyParameters]), [["525500000001", ["Prospecto · Rebeca Ríos", "+525500000002"]]]);
+    assert.deepEqual(replies, [autoWaId]);
+
+    await runtime.ingest(incoming("notice-review", reviewWaId, "Empresa de prueba"));
+    decision = "PROMOTION";
+    await run("notice-review");
+    await drain();
+    assert.equal((await runtime.state((await getMessage("notice-review")).conversationId)).policy.decision, "REVIEW");
+    assert.deepEqual(sent.slice(1).map(item => item.bodyParameters), Array(2).fill(["Por revisar · Empresa de prueba", `+${reviewWaId}`]));
+
+    await runtime.setPolicy(blockedWaId, "BLOCKED");
+    const blockedWebhook = incoming("notice-blocked-file", blockedWaId, "Contacto bloqueado", true);
+    await runtime.ingest(blockedWebhook);
+    await runtime.ingest(blockedWebhook);
+    const blocked = await getMessage("notice-blocked-file");
+    assert.equal(blocked.attachments.length, 1);
+    assert.equal(blocked.incomingNotifications.length, 2);
+    assert.equal(await prisma.chatJob.count({ where: { conversationId: blocked.conversationId } }), 0);
+    await drain();
+    assert.deepEqual(sent.slice(3).map(item => item.bodyParameters), Array(2).fill(["Bloqueado · Contacto bloqueado", `+${blockedWaId}`]));
+    assert.equal(assessments.length, 2);
+    assert.deepEqual(replies, [autoWaId]);
+    assert.ok(sent.every(item => item.templateName === "aviso_mensaje"));
+
+    const inquiries = new PrismaInquiryRepository();
+    const inquiry = await inquiries.createOpen({ contactId: auto.conversation.contactId, conversationId: auto.conversationId, folio: "CM-NEW" });
+    await runtime.ingest(incoming("notice-same-cycle", autoWaId, "Rebeca Ríos"));
+    assert.deepEqual((await getMessage("notice-same-cycle")).incomingNotifications, []);
+    await inquiries.updateStatus(inquiry.id, InquiryStatus.CLOSED);
+    const payload = {
+      inquiryId: inquiry.id, folio: inquiry.folio, fullName: "Rebeca Ríos", phoneE164: "+525500000002",
+      email: "rebecca@example.com", mainNeed: "Consulta fiscal", recommendedPlan: "Asesoría fiscal"
+    };
+    await Promise.all([leadNotifications.notifyOwnerLeadTemplate(payload), leadNotifications.notifyOwnerLeadTemplate(payload)]);
+    assert.deepEqual(sent.slice(5).map(item => item.toWaId).sort(), ["525500000001", "525500000003"]);
+    for (const item of sent.slice(5)) {
+      assert.equal(item.templateName, "aviso_calificacion");
+      assert.deepEqual(item.bodyParameters, [payload.folio, payload.fullName, payload.phoneE164, payload.email, payload.mainNeed, payload.recommendedPlan]);
+    }
+    const events = await prisma.notificationEvent.findMany({ where: { inquiryId: inquiry.id } });
+    assert.equal(events.length, 2);
+    assert.ok(events.every(item => item.sentAt));
+
+    await runtime.ingest(incoming("notice-new-cycle", autoWaId, "Rebeca Ríos"));
+    assert.equal((await getMessage("notice-new-cycle")).incomingNotifications.length, 1);
+    await runtime.setPolicy(autoWaId, "BLOCKED");
+    await drain();
+    assert.deepEqual(sent.at(-1)?.bodyParameters, ["Bloqueado · Rebeca Ríos", "+525500000002"]);
+    assert.equal((await prisma.chatJob.findUniqueOrThrow({ where: { id: "in:notice-new-cycle" } })).status, "CANCELLED");
+    assert.deepEqual(replies, [autoWaId]);
+
+    await runtime.ingest(incoming("notice-interrupted", interruptedWaId, "Contacto pendiente"));
+    await prisma.chatJob.update({ where: { id: "in:notice-interrupted" }, data: { status: "FAILED" } });
+    assert.ok((await getMessage("notice-interrupted")).incomingNotifications.every(item => item.status === "WAITING"));
+    await drain();
+    assert.ok((await getMessage("notice-interrupted")).incomingNotifications.every(item => item.status === "SENT"));
+    assert.deepEqual(sent.at(-1)?.bodyParameters, ["Prospecto · Contacto pendiente", `+${interruptedWaId}`]);
+    assert.deepEqual(replies, [autoWaId]);
+  } finally {
+    for (const contact of await prisma.contact.findMany({ where: { waId: { in: phones } } })) {
+      await new PrismaContactRepository().deleteWithRelations(contact.id);
+    }
+    await prisma.numberPolicy.deleteMany({ where: { waId: { in: phones } } });
+    await repo.saveSettings({ recipients: [] });
+    await prisma.$disconnect();
+  }
 });

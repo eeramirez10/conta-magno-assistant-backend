@@ -3,117 +3,145 @@ import test from "node:test";
 import express from "express";
 import { IncomingNotificationApplicationService } from "../src/application/services/IncomingNotificationApplicationService.js";
 import { IncomingNotificationSettingsRequestDTO } from "../src/application/dtos/request/notifications/IncomingNotificationSettingsRequestDTO.js";
-import { defaultIncomingNotificationSettings, IIncomingNotificationRepository, IncomingNotificationSettings } from "../src/domain/repositories/IIncomingNotificationRepository.js";
+import { IIncomingNotificationRepository, IncomingNotificationSettings, PendingIncomingNotification, NotificationType } from "../src/domain/repositories/IIncomingNotificationRepository.js";
 import { SettingsAdminController } from "../src/presentation/http/controllers/SettingsAdminController.js";
 import { buildAdminRouter } from "../src/presentation/http/routes/admin.routes.js";
 import { fixture, deferred } from "./helpers.js";
 import { ConversationStage } from "../src/domain/enums/ConversationStage.js";
 import { MetaWhatsAppClient, MetaWhatsAppTemplateError } from "../src/infrastructure/integrations/whatsapp/meta/MetaWhatsAppClient.js";
 
+const recipients = [
+  { phone: "525511111111", firstMessage: true, newProspect: true },
+  { phone: "525522222222", firstMessage: true, newProspect: false },
+  { phone: "525533333333", firstMessage: false, newProspect: true },
+  { phone: "525544444444", firstMessage: false, newProspect: false }
+];
+const templateNames = { firstMessage: "nombre_aviso_mensaje_recibido", newProspect: "aviso_calificacion" };
+const contactActivity = async (_id: string, work: () => Promise<void>) => work();
+
 function notificationsFixture() {
-  let settings: IncomingNotificationSettings = { ...defaultIncomingNotificationSettings, recipients: [] };
-  const deliveries = new Map<string, { id: string; status: string; providerId?: string }>();
-  const sent: any[] = [];
+  let settings: IncomingNotificationSettings = { recipients: [] };
+  const deliveries = new Map<string, PendingIncomingNotification & { status: string }>();
+  const sent: Parameters<MetaWhatsAppClient["sendTemplate"]>[0][] = [];
   let configured = true;
-  let cycle = 0;
-  let claimedCycle = -1;
-  const messageCycles = new Map<string, number>();
-  let template = { name: "nombre_aviso_mensaje_recibido", languageCode: "es_MX" };
-  let send: (payload: any) => Promise<{ id: string | null }> = async () => ({ id: "wamid_test" });
+  let decision: string | undefined;
+  let send: typeof metaClient.sendTemplate = async () => ({ id: "wamid_test" });
   const repository: IIncomingNotificationRepository = {
     getSettings: async () => settings,
     saveSettings: async (next) => { settings = next; return settings; },
-    claimCycleForMessage: async (messageId) => {
-      const messageCycle = messageCycles.get(messageId) ?? cycle;
-      messageCycles.set(messageId, messageCycle);
-      if (messageCycle !== cycle || claimedCycle === cycle) return false;
-      claimedCycle = cycle;
+    listPending: async () => [...deliveries.values()].filter(item => item.status === "PENDING"),
+    claimDelivery: async (id) => {
+      const item = deliveries.get(id);
+      if (item?.status !== "PENDING") return false;
+      item.status = "SENDING";
       return true;
     },
-    claimDelivery: async (messageId, recipient) => {
-      const key = `${messageId}:${recipient}`;
-      if (deliveries.has(key)) return null;
-      deliveries.set(key, { id: key, status: "PENDING" });
-      return key;
-    },
-    markSent: async (id, providerId) => { Object.assign(deliveries.get(id)!, { status: "SENT", providerId }); },
-    markFailed: async (id) => { deliveries.get(id)!.status = "FAILED"; }
+    getPolicyDecision: async () => decision,
+    finishDelivery: async (id, result) => { Object.assign(deliveries.get(id)!, result); }
   };
-  const metaClient = { sendTemplate: async (payload: any) => { sent.push(payload); return send(payload); } };
-  const service = new IncomingNotificationApplicationService(repository, metaClient, () => configured, () => template);
-  const activate = () => service.saveSettings({ recipients: ["525511111111", "525522222222"] });
-  return { service, repository, activate, deliveries, sent, metaClient,
-    resetCycle: () => { cycle++; }, recordMessage: (id: string) => { messageCycles.set(id, cycle); },
-    setTemplate: (value: typeof template) => { template = value; },
-    setSend: (fn: typeof send) => { send = fn; }, setConfigured: (value: boolean) => { configured = value; } };
+  const metaClient: Pick<MetaWhatsAppClient, "sendTemplate"> = {
+    sendTemplate: async (payload) => { sent.push(payload); return send(payload); }
+  };
+  const makeService = () => new IncomingNotificationApplicationService(repository, metaClient, () => configured,
+    (type) => ({ name: templateNames[type], languageCode: "es_MX" }));
+  const service = makeService();
+  const record = (status = "PENDING") => {
+    for (const [i, item] of recipients.entries()) {
+      const id = String(i);
+      deliveries.set(id, { id, status, recipient: item.phone, senderName: "María Pérez", senderWaId: "5215555555555", contactId: "contact" });
+    }
+  };
+  return { service, makeService, repository, deliveries, sent, record,
+    activate: () => service.saveSettings({ recipients }),
+    setDecision: (value: string) => { decision = value; },
+    setSend: (fn: typeof send) => { send = fn; },
+    setConfigured: (value: boolean) => { configured = value; } };
 }
 
-const message = { messageId: "message_test", senderWaId: "525533333333", senderName: "María Pérez" };
+for (const [decision, label] of [["AUTO", "Prospecto"], ["REVIEW", "Por revisar"], ["BLOCKED", "Bloqueado"]]) {
+  test(`dispatches a ready ${decision} notice once per eligible recipient, even across workers`, async () => {
+    const f = notificationsFixture();
+    await f.activate();
+    f.setDecision(decision);
+    f.record("WAITING");
+    await f.service.dispatchPending(contactActivity);
+    assert.equal(f.sent.length, 0);
+    f.record();
+    await Promise.all([f.service.dispatchPending(contactActivity), f.makeService().dispatchPending(contactActivity)]);
+    await f.makeService().dispatchPending(contactActivity);
+    assert.deepEqual(f.sent.map(item => item.toWaId).sort(), ["525511111111", "525522222222"]);
+    for (const item of f.sent) {
+      assert.equal(item.templateName, templateNames.firstMessage);
+      assert.deepEqual(item.bodyParameters, [`${label} · María Pérez`, "+525555555555"]);
+    }
+    assert.deepEqual([...f.deliveries.values()].map(item => item.status), ["SENT", "SENT", "SKIPPED", "SKIPPED"]);
+  });
+}
 
-test("incoming notifications are disabled by default and retain a saved configuration", async () => {
+test("provider rejection and missing IDs are recorded once and a successful claim survives a status-write failure", async () => {
   const f = notificationsFixture();
-  assert.deepEqual(await f.service.getSettings(), { recipients: [] });
-  await f.service.notifyMessage(message);
-  assert.equal(f.sent.length, 0);
   await f.activate();
-  assert.deepEqual((await f.service.getSettings()).recipients, ["525511111111", "525522222222"]);
-});
-
-test("concurrent delivery attempts notify each recipient only once and use the two template parameters", async () => {
-  const f = notificationsFixture(); await f.activate();
-  await Promise.all([f.service.notifyMessage(message), f.service.notifyMessage(message)]);
+  f.record();
+  f.setConfigured(false);
+  await f.service.dispatchPending(contactActivity);
+  assert.equal(f.sent.length, 0);
+  f.setConfigured(true);
+  f.setSend(async ({ toWaId }) => {
+    if (toWaId === recipients[0].phone) throw new Error("provider unavailable");
+    return { id: null };
+  });
+  await f.service.dispatchPending(contactActivity);
+  await f.service.dispatchPending(contactActivity);
+  assert.deepEqual([...f.deliveries.values()].map(item => item.status), ["FAILED", "FAILED", "SKIPPED", "SKIPPED"]);
   assert.equal(f.sent.length, 2);
-  assert.deepEqual(f.sent.map((item) => item.toWaId), ["525511111111", "525522222222"]);
-  assert.deepEqual(f.sent[0].bodyParameters, ["María Pérez", "+525533333333"]);
-  assert.equal(f.sent[0].templateName, "nombre_aviso_mensaje_recibido");
-  assert.ok([...f.deliveries.values()].every((delivery) => delivery.status === "SENT"));
+
+  f.record();
+  f.setSend(async () => ({ id: "wamid_success" }));
+  f.repository.finishDelivery = async () => { throw new Error("status write failed"); };
+  await f.service.dispatchPending(contactActivity);
+  await f.service.dispatchPending(contactActivity);
+  assert.equal(f.sent.length, 4);
+  assert.equal(f.deliveries.get("0")?.status, "SENDING");
 });
 
-test("provider failures do not reject the notification or stop other recipients and are not replayed", async () => {
-  const f = notificationsFixture(); await f.activate();
-  f.setSend(async (payload) => { if (payload.toWaId === "525511111111") throw new Error("simulated failure"); return { id: "wamid_ok" }; });
-  await f.service.notifyMessage(message);
-  assert.deepEqual([...f.deliveries.values()].map((delivery) => delivery.status), ["FAILED", "SENT"]);
-  await f.service.notifyMessage(message); assert.equal(f.sent.length, 2);
-});
-
-test("missing provider IDs count as failures and missing credentials never cause a send", async () => {
-  const f = notificationsFixture(); await f.activate(); f.setSend(async () => ({ id: null }));
-  await f.service.notifyMessage(message);
-  assert.ok([...f.deliveries.values()].every((delivery) => delivery.status === "FAILED"));
-  f.setConfigured(false); await f.service.notifyMessage({ ...message, messageId: "second" });
-  assert.equal(f.sent.length, 2);
-});
-
-test("recipient matching the sender is excluded, including legacy Mexico numbers", async () => {
-  const f = notificationsFixture(); await f.activate();
-  await f.service.notifyMessage({ ...message, senderWaId: "5215511111111" });
-  assert.deepEqual(f.sent.map((item) => item.toWaId), ["525522222222"]);
-});
-
-test("saved numbers can be tested without consuming the notification cycle or creating delivery records", async () => {
-  const f = notificationsFixture(); await f.activate();
-  f.setSend(async (payload) => { if (payload.toWaId === "525511111111") throw new Error("template missing"); return { id: "wamid_test" }; });
-  const results = await f.service.testSavedSettings();
-  assert.deepEqual(results.map((result) => result.accepted), [false, true]);
-  assert.equal(f.deliveries.size, 0);
-  assert.deepEqual(f.sent[0].bodyParameters, ["Contacto de prueba", "+525555555555"]);
-  assert.equal(f.sent[0].templateName, "nombre_aviso_mensaje_recibido");
-  await f.service.notifyMessage(message); assert.equal(f.sent.length, 4);
-});
-
-test("repository errors are contained so the assistant can continue", async () => {
+test("settings tests select saved recipients independently and leave the outbox untouched", async () => {
   const f = notificationsFixture();
-  f.repository.getSettings = async () => { throw new Error("database unavailable"); };
-  await f.service.notifyMessage(message); assert.equal(f.sent.length, 0);
+  await f.activate();
+  f.record("WAITING");
+  f.setSend(async ({ toWaId }) => {
+    if (toWaId === recipients[1].phone) throw new MetaWhatsAppTemplateError(400, 132001, "simulated");
+    return { id: "wamid_success" };
+  });
+  const first = await f.service.testSavedSettings("firstMessage");
+  assert.deepEqual(first.map(item => item.accepted), [true, false]);
+  assert.match(first[1].error!, /132001/);
+  assert.deepEqual(f.sent[0].bodyParameters, ["Por revisar · Contacto de prueba", "+525555555555"]);
+  const prospect = await f.service.testSavedSettings("newProspect");
+  assert.deepEqual(prospect.map(item => item.recipient), [recipients[0].phone, recipients[2].phone]);
+  assert.equal(f.sent[2].templateName, templateNames.newProspect);
+  assert.deepEqual(f.sent[2].bodyParameters, [
+    "CM-PRUEBA", "Contacto de prueba", "+525555555555", "prospecto@example.com", "Declaración anual de prueba", "Asesoría fiscal de prueba"
+  ]);
+  assert.ok([...f.deliveries.values()].every(item => item.status === "WAITING"));
 });
 
-test("an accepted alert is not resent if its database status update fails", async () => {
-  const f = notificationsFixture(); await f.activate();
-  f.repository.markSent = async () => { throw new Error("status write failed"); };
-  await f.service.notifyMessage(message); await f.service.notifyMessage(message);
-  assert.equal(f.sent.length, 2);
-  assert.ok([...f.deliveries.values()].every((delivery) => delivery.status === "PENDING"));
+test("a slow provider runs inside contact activity so deletion waits for its delivery records", async () => {
+  const f = notificationsFixture();
+  const contacts = fixture();
+  const entered = deferred();
+  const release = deferred();
+  await f.activate();
+  f.record();
+  f.setSend(async () => { entered.resolve(); await release.promise; return { id: "accepted" }; });
+  for (const item of f.deliveries.values()) item.contactId = contacts.contact.id;
+  const sending = f.service.dispatchPending((id, work) => contacts.contactService.withConversationActivity(id, work));
+  await entered.promise;
+  const deleting = contacts.contactService.deletePermanently(contacts.contact.id);
+  assert.equal(contacts.effects.deletedLocally, false);
+  release.resolve();
+  await sending;
+  await deleting;
+  assert.equal(contacts.effects.deletedLocally, true);
 });
 
 test("Meta requests use positional body parameters and a timeout, and expose rejection codes without a successful send", async () => {
@@ -134,21 +162,22 @@ test("Meta requests use positional body parameters and a timeout, and expose rej
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test("settings reject malformed numbers, missing recipients and excessive recipients; equivalent numbers are deduplicated", () => {
-  const valid = { recipients: ["+52 (55) 1111-1111", "525511111111", "00525511111111"] };
-  const [error, settings] = IncomingNotificationSettingsRequestDTO.validate(valid);
-  assert.equal(error, undefined); assert.deepEqual(settings?.recipients, ["525511111111"]);
-  for (const patch of [
-    { recipients: undefined }, { recipients: "525511111111" }, { recipients: ["email@example.com"] },
-    { recipients: ["555"] }, { recipients: Array(11).fill("525511111111") }
-  ]) assert.ok(IncomingNotificationSettingsRequestDTO.validate({ ...valid, ...patch })[0]);
+test("settings validate both flags, normalize technical phone formats and enforce ten unique recipients", () => {
+  const valid = { recipients: [{ ...recipients[0], phone: "+52 (55) 1111-1111" }, ...recipients.slice(1)] };
+  assert.deepEqual(IncomingNotificationSettingsRequestDTO.validate(valid)[1], { recipients });
   assert.deepEqual(IncomingNotificationSettingsRequestDTO.validate({ recipients: [] })[1], { recipients: [] });
-  // Old clients cannot override the server's approved template or activation policy.
-  assert.deepEqual(IncomingNotificationSettingsRequestDTO.validate({ ...valid, enabled: false, templateMode: "OWNER_LEAD", templateName: "legacy", languageCode: "en" })[1], { recipients: ["525511111111"] });
+  for (const invalid of [
+    undefined, "525511111111", [{ phone: recipients[0].phone }], [{ ...recipients[0], firstMessage: "true" }],
+    [{ ...recipients[0], phone: "555" }], [{ ...recipients[0], phone: "email@example.com" }],
+    [recipients[0], { ...recipients[1], phone: "00525511111111" }],
+    Array.from({ length: 11 }, (_, i) => ({ ...recipients[0], phone: String(525511111100 + i) }))
+  ]) assert.ok(IncomingNotificationSettingsRequestDTO.validate({ recipients: invalid })[0]);
 });
 
-test("administrative settings and real test sends require authentication and validation", async () => {
-  const f = notificationsFixture(); const app = express(); app.use(express.json());
+test("authenticated settings save all combinations without sending and validate the test type", async () => {
+  const f = notificationsFixture();
+  const app = express();
+  app.use(express.json());
   app.use(buildAdminRouter({} as any, {} as any, {} as any, {} as any,
     { getAuthenticatedUser: async (token: string) => token === "test_token" ? { id: "admin" } : null } as any,
     new SettingsAdminController(f.service)));
@@ -157,140 +186,49 @@ test("administrative settings and real test sends require authentication and val
   const address = server.address(); assert.ok(address && typeof address === "object");
   const endpoint = `http://127.0.0.1:${address.port}/api/settings/incoming-notifications`;
   const headers = { Authorization: "Bearer test_token", "Content-Type": "application/json" };
+  const postTest = (type?: NotificationType) => fetch(`${endpoint}/test`, { method: "POST", headers, body: JSON.stringify({ type }) });
   try {
     for (const method of ["GET", "PATCH", "POST"]) {
       const response = await fetch(method === "POST" ? `${endpoint}/test` : endpoint, { method });
       assert.equal(response.status, 401);
     }
-    const get = await fetch(endpoint, { headers }); const initial = await get.json() as any;
-    assert.deepEqual(initial, { data: { recipients: [] }, metaConfigured: true });
-    const invalid = await fetch(endpoint, { method: "PATCH", headers, body: JSON.stringify({ recipients: "not-a-list" }) });
-    assert.equal(invalid.status, 400);
-    const saved = await fetch(endpoint, { method: "PATCH", headers, body: JSON.stringify({ ...defaultIncomingNotificationSettings, recipients: ["+525511111111"] }) });
-    assert.equal(saved.status, 200); assert.deepEqual((await saved.json() as any).data.recipients, ["525511111111"]);
-    const tested = await fetch(`${endpoint}/test`, { method: "POST", headers });
-    assert.equal(tested.status, 200); assert.equal((await tested.json() as any).results[0].accepted, true);
+    assert.deepEqual(await (await fetch(endpoint, { headers })).json(), {
+      data: { recipients: [] }, templatesAvailable: { firstMessage: true, newProspect: true }
+    });
+    assert.equal((await postTest()).status, 400);
+    assert.equal((await postTest("firstMessage")).status, 400);
+    const saved = await fetch(endpoint, { method: "PATCH", headers, body: JSON.stringify({ recipients }) });
+    assert.equal(saved.status, 200);
+    assert.deepEqual((await saved.json() as any).data.recipients, recipients);
+    assert.equal(f.sent.length, 0);
+    for (const type of ["firstMessage", "newProspect"] as const) {
+      const tested = await postTest(type);
+      assert.equal(tested.status, 200);
+      assert.deepEqual((await tested.json() as any).results.map((item: any) => item.recipient), recipients.filter(item => item[type]).map(item => item.phone));
+    }
     f.setConfigured(false);
-    assert.equal((await fetch(endpoint, { method: "PATCH", headers, body: JSON.stringify({ recipients: ["+525522222222"] }) })).status, 200);
-    assert.equal((await fetch(`${endpoint}/test`, { method: "POST", headers })).status, 400);
-    const cleared = await fetch(endpoint, { method: "PATCH", headers, body: JSON.stringify({ recipients: [] }) });
-    assert.equal(cleared.status, 200); assert.deepEqual((await cleared.json() as any).data, { recipients: [] });
-    f.setConfigured(true);
-    assert.equal((await fetch(`${endpoint}/test`, { method: "POST", headers })).status, 400);
-  } finally { server.closeAllConnections(); await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())); }
+    assert.equal((await postTest("newProspect")).status, 400);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
 });
 
-test("the orchestrator submits new inbound messages during AI and human control, excluding duplicate webhooks", async () => {
-  const f = fixture(); await f.orchestrator.processIncoming(f.provider, f.incoming("first"));
-  await f.orchestrator.processIncoming(f.provider, f.incoming("first"));
-  await f.conversationService.takeHumanControl(f.conversation.id);
-  await f.orchestrator.processIncoming(f.provider, f.incoming("human"));
-  await f.orchestrator.processIncoming(f.provider, f.incoming("human"));
-  assert.equal(f.incomingAlerts.length, 2); assert.equal(f.sent.length, 1);
-  assert.deepEqual(f.incomingAlerts.map((alert) => alert.messageId), f.messages.filter((entry) => entry.direction === "IN").map((entry) => entry.id));
-});
-
-test("a queued message is submitted for alerting while the previous AI response is still being generated", async () => {
-  const f = fixture(); const entered = deferred(); const release = deferred();
-  const originalGeneration = f.remote.sdk.responses.create;
-  let generationCount = 0;
-  f.remote.sdk.responses.create = async (payload) => {
-    if (++generationCount === 1) { entered.resolve(); await release.promise; }
-    return originalGeneration(payload);
-  };
-  const first = f.orchestrator.processIncoming(f.provider, f.incoming("first")); await entered.promise;
-  assert.equal((await f.orchestrator.processIncoming(f.provider, f.incoming("second"))).folio, "QUEUED");
-  assert.equal(f.incomingAlerts.length, 2); assert.equal(f.sent.length, 0);
-  release.resolve(); await first;
-  assert.equal(f.sent.length, 2);
-});
-
-test("distinct inbound messages produce only one alert per contact cycle, including after service restart", async () => {
-  const f = notificationsFixture(); await f.activate();
-  await Promise.all([f.service.notifyMessage(message), f.service.notifyMessage({ ...message, messageId: "second" })]);
-  const restarted = new IncomingNotificationApplicationService(f.repository, f.metaClient, () => true);
-  await restarted.notifyMessage({ ...message, messageId: "third" });
-  assert.equal(f.sent.length, 2);
-  f.resetCycle();
-  await restarted.notifyMessage({ ...message, messageId: "after_qualification" });
-  await restarted.notifyMessage({ ...message, messageId: "another_followup" });
-  assert.equal(f.sent.length, 4);
-});
-
-test("delayed messages from before qualification cannot consume the next cycle", async () => {
-  const f = notificationsFixture(); await f.activate(); f.recordMessage(message.messageId); f.resetCycle();
-  await f.service.notifyMessage(message); assert.equal(f.sent.length, 0);
-  await f.service.notifyMessage({ ...message, messageId: "after_qualification" }); assert.equal(f.sent.length, 2);
-});
-
-test("disabling and reenabling alerts does not reset the contact cycle", async () => {
-  const f = notificationsFixture(); await f.activate(); await f.service.notifyMessage(message);
-  await f.service.saveSettings({ recipients: [] });
-  await f.service.notifyMessage({ ...message, messageId: "while_disabled" });
-  await f.activate();
-  await f.service.notifyMessage({ ...message, messageId: "after_reenabling" });
-  assert.equal(f.sent.length, 2);
-});
-
-test("legacy prospect-template settings are ignored and notifications always use the approved incoming-message template", async () => {
-  const f = notificationsFixture(); await f.activate();
-  const recipients = (await f.service.getSettings()).recipients;
-  f.repository.getSettings = async () => ({ recipients, enabled: false, templateMode: "OWNER_LEAD", templateName: "legacy_template", languageCode: "en" } as any);
-  await f.service.notifyMessage(message);
-  assert.equal(f.sent[0].templateName, "nombre_aviso_mensaje_recibido"); assert.equal(f.sent[0].languageCode, "es_MX");
-  assert.deepEqual(f.sent[0].bodyParameters, ["María Pérez", "+525533333333"]);
-});
-
-test("invalid template environment configuration does not consume a cycle and its configured language is used for tests and alerts", async () => {
-  const f = notificationsFixture(); await f.activate();
-  f.setTemplate({ name: "invalid template", languageCode: "Español" });
-  assert.equal(f.service.canSend(), false);
-  await f.service.notifyMessage(message); assert.equal(f.sent.length, 0);
-  await assert.rejects(f.service.testSavedSettings());
-  f.setTemplate({ name: "nombre_aviso_mensaje_recibido", languageCode: "es" });
-  await f.service.testSavedSettings(); await f.service.notifyMessage(message);
-  assert.equal(f.sent.length, 4);
-  assert.ok(f.sent.every((payload) => payload.languageCode === "es" && payload.bodyParameters.length === 2));
-});
-
-test("a duplicate insert race never starts a second alert or assistant turn", async () => {
+test("a duplicate insert race never starts a second assistant turn", async () => {
   const f = fixture(); const add = f.conversationService.addInboundMessage.bind(f.conversationService);
   f.conversationService.addInboundMessage = async (payload) => {
     await add(payload); throw { code: "P2002" };
   };
   const result = await f.orchestrator.processIncoming(f.provider, f.incoming("raced_duplicate"));
-  assert.equal(result.folio, "DUPLICATE"); assert.equal(f.incomingAlerts.length, 0); assert.equal(f.sent.length, 0);
+  assert.equal(result.folio, "DUPLICATE"); assert.equal(f.sent.length, 0);
 });
 
-test("media under AI and human control is stored and alerts once without invoking the model", async () => {
+test("legacy media under AI and human control is stored without invoking the model", async () => {
   const f = fixture(); const audio = { ...f.incoming("audio"), messageType: "audio", text: "" };
   assert.equal((await f.orchestrator.processIncoming(f.provider, audio)).folio, "UNSUPPORTED_MEDIA");
   await f.orchestrator.processIncoming(f.provider, audio);
   f.conversation.stage = ConversationStage.PENDING_HUMAN;
   await f.orchestrator.processIncoming(f.provider, { ...audio, providerMessageId: "audio_human" });
-  assert.equal(f.incomingAlerts.length, 2); assert.equal(f.remote.requests.length, 0); assert.equal(f.sent.length, 1);
+  assert.equal(f.remote.requests.length, 0); assert.equal(f.sent.length, 1);
   assert.ok(f.messages.filter((entry) => entry.direction === "IN").every((entry) => entry.text === "[audio message]"));
-});
-
-test("a slow alert does not delay the AI reply and contact deletion waits for the pending alert", async () => {
-  const f = fixture(); const entered = deferred(); const release = deferred();
-  f.incomingNotifications.notifyMessage = async () => { entered.resolve(); await release.promise; };
-  const replied = deferred();
-  const originalSend = f.provider.sendTextMessage;
-  f.provider.sendTextMessage = async (...args: any[]) => { const result = await originalSend(...args); replied.resolve(); return result; };
-  const processing = f.orchestrator.processIncoming(f.provider, f.incoming("first"));
-  await entered.promise; await replied.promise;
-  assert.equal(f.sent.length, 1);
-  const deleting = f.contactService.deletePermanently(f.contact.id);
-  assert.equal(f.effects.deletedLocally, false);
-  release.resolve(); await processing; await deleting;
-  assert.equal(f.effects.deletedLocally, true);
-});
-
-test("a failed alert provider does not prevent an assistant reply", async () => {
-  const f = fixture(); const notifications = notificationsFixture(); await notifications.activate();
-  notifications.setSend(async () => { throw new Error("WhatsApp notification unavailable"); });
-  f.incomingNotifications.notifyMessage = (payload) => notifications.service.notifyMessage(payload);
-  await f.orchestrator.processIncoming(f.provider, f.incoming("first"));
-  assert.equal(f.sent.length, 1); assert.equal(notifications.sent.length, 2);
 });

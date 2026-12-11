@@ -1,6 +1,7 @@
 import { Message } from "../../domain/entities/Message.js";
 import { IMessageRepository } from "../../domain/repositories/IMessageRepository.js";
 import { prisma } from "../database/prisma.js";
+import { lockIncomingNotificationCycle, reserveIncomingNotifications } from "./PrismaIncomingNotificationRepository.js";
 
 function mapMessage(row: {
   id: string;
@@ -36,9 +37,10 @@ export class PrismaMessageRepository implements IMessageRepository {
     openAiSyncedAt?: Date;
   }): Promise<Message> {
     const row = await prisma.$transaction(async (transaction) => {
-      const conversation = payload.direction === "IN" ? await transaction.conversation.findUniqueOrThrow({
-        where: { id: payload.conversationId }, select: { contact: { select: { incomingNotificationCycle: true } } }
-      }) : null;
+      const contact = payload.direction === "IN" ? (await transaction.conversation.findUniqueOrThrow({
+        where: { id: payload.conversationId }, select: { contact: { select: { id: true, waId: true, fullName: true } } }
+      })).contact : null;
+      const cycle = contact ? await lockIncomingNotificationCycle(transaction, contact.id) : null;
       const createdMessage = await transaction.message.create({
         data: {
           conversationId: payload.conversationId,
@@ -46,10 +48,15 @@ export class PrismaMessageRepository implements IMessageRepository {
           providerMessageId: payload.providerMessageId ?? null,
           text: payload.text,
           openAiSyncedAt: payload.openAiSyncedAt,
-          incomingNotificationCycle: conversation?.contact.incomingNotificationCycle ?? null,
+          incomingNotificationCycle: cycle,
           rawPayload: payload.rawPayload as object
         }
       });
+
+      if (contact) {
+        const profileName = (payload.rawPayload as { ProfileName?: unknown } | null)?.ProfileName;
+        await reserveIncomingNotifications(transaction, createdMessage, contact, typeof profileName === "string" ? profileName : contact.fullName, false);
+      }
 
       await transaction.conversation.update({
         where: { id: payload.conversationId },

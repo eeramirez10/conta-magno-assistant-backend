@@ -151,11 +151,13 @@ model NotificationEvent {
   eventType NotificationEventType
   channel   String
   payload   Json
+  recipient String?
   sentAt    DateTime?
   createdAt DateTime              @default(now())
   inquiry   Inquiry               @relation(fields: [inquiryId], references: [id])
 
   @@index([inquiryId, eventType])
+  @@unique([inquiryId, eventType, channel, recipient])
 }
 
 model AvailabilitySlot {
@@ -203,7 +205,8 @@ model AdminUser {
 model IncomingNotificationSettings {
   id           String   @id @default("incoming-whatsapp")
   enabled      Boolean  @default(false)
-  recipients   String[] @default([])
+  recipientPreferences Json @default("[]")
+  ownerRecipientImported Boolean @default(false)
   templateName String   @default("aviso_mensaje_recibido")
   languageCode String   @default("es_MX")
   templateMode IncomingNotificationTemplateMode @default(INCOMING_MESSAGE)
@@ -214,6 +217,7 @@ model IncomingMessageNotification {
   id                String   @id @default(cuid())
   messageId         String
   recipient         String
+  senderName        String?
   status            String   @default("PENDING")
   providerMessageId String?
   createdAt         DateTime @default(now())
@@ -221,6 +225,7 @@ model IncomingMessageNotification {
   message           Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
 
   @@unique([messageId, recipient])
+  @@index([status, createdAt])
 }
 
 model ChatControl {

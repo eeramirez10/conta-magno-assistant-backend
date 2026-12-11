@@ -24,6 +24,7 @@ test("additive migrations preserve history and persist notification settings wit
     await rm(join(temp, "migrations/20261004010000_add_incoming_notifications"), { recursive: true });
     await rm(join(temp, "migrations/20261005000000_incoming_notification_cycles"), { recursive: true });
     await rm(join(temp, "migrations/20261210000000_internal_blocking"), { recursive: true });
+    await rm(join(temp, "migrations/20261211000000_notification_recipient_preferences"), { recursive: true });
     const schema = (await readFile(join(temp, "schema.prisma"), "utf8"))
       .replace(/^.*openAiConversationId.*\n/m, "").replace(/^.*openAiSyncedAt.*\n/m, "")
       .replace(/^.*incomingNotifications.*\n/m, "")
@@ -43,6 +44,13 @@ test("additive migrations preserve history and persist notification settings wit
     deploy(join(temp, "schema.prisma"));
     await prisma.$executeRaw`INSERT INTO "IncomingMessageNotification" (id, "messageId", recipient, status) VALUES ('legacy_alert', 'legacy_message', '525544444444', 'SENT')`;
     await prisma.$executeRaw`INSERT INTO "Inquiry" (id, folio, "contactId", "conversationId", status, "updatedAt") VALUES ('legacy_inquiry', 'CM-LEGACY', 'legacy_contact', 'legacy_conversation', 'QUALIFIED', now())`;
+    await prisma.$executeRaw`INSERT INTO "IncomingNotificationSettings" (id, enabled, recipients, "updatedAt")
+      VALUES ('incoming-whatsapp', true, ARRAY['+525511111111', '5215522222222', '00525511111111'], now())`;
+    await prisma.$executeRaw`INSERT INTO "IncomingMessageNotification" (id, "messageId", recipient)
+      VALUES ('legacy_in_flight', 'legacy_message', '525511111111')`;
+    await prisma.$executeRaw`INSERT INTO "NotificationEvent" (id, "inquiryId", "eventType", channel, payload) VALUES
+      ('legacy_owner', 'legacy_inquiry', 'OWNER_LEAD_TEMPLATE_SENT', 'WHATSAPP', '{"to":"whatsapp:+525522222222"}'),
+      ('legacy_owner_duplicate', 'legacy_inquiry', 'OWNER_LEAD_TEMPLATE_SENT', 'WHATSAPP', '{"to":"5215522222222"}')`;
     deploy(resolve("prisma/schema.prisma"));
     const blockedPolicy = await prisma.numberPolicy.findUniqueOrThrow({ where: { waId: '525555555555' } });
     assert.equal(blockedPolicy.decision, 'BLOCKED');
@@ -75,25 +83,36 @@ test("additive migrations preserve history and persist notification settings wit
       await conversationRepo.updateStage(conversation.id, "PENDING_HUMAN" as any);
       assert.equal((await conversationRepo.updateStageUnlessHumanControls(conversation.id, "COMPLETED" as any)).stage, "PENDING_HUMAN");
       const { PrismaIncomingNotificationRepository } = await import("../src/infrastructure/repositories/PrismaIncomingNotificationRepository.js");
-      const notificationRepo = new PrismaIncomingNotificationRepository();
-      const defaults = await notificationRepo.getSettings();
-      assert.deepEqual(defaults, { recipients: [] });
-      const settings = { recipients: ["525511111111"] };
+      const notificationRepo = new PrismaIncomingNotificationRepository("whatsapp:+525522222222");
+      const migrated = { recipients: [
+        { phone: "525511111111", firstMessage: true, newProspect: false },
+        { phone: "525522222222", firstMessage: true, newProspect: true }
+      ] };
+      assert.deepEqual(await Promise.all([notificationRepo.getSettings(), notificationRepo.getSettings()]), [migrated, migrated]);
+      assert.deepEqual(await new PrismaIncomingNotificationRepository("whatsapp:+525599999999").getSettings(), migrated);
+      assert.deepEqual(await notificationRepo.listPending(), []);
+      assert.equal((await prisma.incomingMessageNotification.findUniqueOrThrow({ where: { id: "legacy_in_flight" } })).status, "SENDING");
+      const settings = { recipients: [
+        ...migrated.recipients,
+        { phone: "525533333333", firstMessage: false, newProspect: true },
+        { phone: "525544444444", firstMessage: false, newProspect: false }
+      ] };
       await notificationRepo.saveSettings(settings);
-      assert.deepEqual(await notificationRepo.getSettings(), settings);
       await prisma.incomingNotificationSettings.update({ where: { id: "incoming-whatsapp" }, data: {
         enabled: false, templateMode: "OWNER_LEAD", templateName: "legacy_template", languageCode: "en"
       } });
       assert.deepEqual(await notificationRepo.getSettings(), settings);
-      await notificationRepo.saveSettings(settings);
-      assert.equal((await prisma.incomingNotificationSettings.findUniqueOrThrow({ where: { id: "incoming-whatsapp" } })).enabled, true);
+      assert.equal(await prisma.notificationEvent.count({ where: { inquiryId: "legacy_inquiry" } }), 2);
+      const { PrismaNotificationRepository } = await import("../src/infrastructure/repositories/PrismaNotificationRepository.js");
+      const eventRepo = new PrismaNotificationRepository();
+      assert.equal(await eventRepo.claimQualifiedLeadDelivery("legacy_inquiry", "525522222222", {}), null);
+      const otherClaims = await Promise.all([
+        eventRepo.claimQualifiedLeadDelivery("legacy_inquiry", "525533333333", {}),
+        eventRepo.claimQualifiedLeadDelivery("legacy_inquiry", "525533333333", {})
+      ]);
+      assert.equal(otherClaims.filter(Boolean).length, 1);
       assert.equal((await prisma.contact.findUniqueOrThrow({ where: { id: "legacy_contact" } })).incomingNotificationClaimedCycle, 0);
       assert.ok((await prisma.inquiry.findUniqueOrThrow({ where: { id: "legacy_inquiry" } })).incomingNotificationResetAt);
-      assert.equal(await notificationRepo.claimCycleForMessage(message.id), false);
-      const claims = await Promise.all([notificationRepo.claimDelivery(message.id, "525511111111"), notificationRepo.claimDelivery(message.id, "525511111111")]);
-      assert.equal(claims.filter(Boolean).length, 1);
-      await notificationRepo.markSent(claims.find(Boolean)!, "wamid_accepted");
-      assert.equal((await prisma.incomingMessageNotification.findUniqueOrThrow({ where: { id: claims.find(Boolean)! } })).status, "SENT");
       const { PrismaInquiryRepository } = await import("../src/infrastructure/repositories/PrismaInquiryRepository.js");
       const inquiryRepo = new PrismaInquiryRepository();
       await inquiryRepo.updateStatus("legacy_inquiry", InquiryStatus.CLOSED);
@@ -102,13 +121,18 @@ test("additive migrations preserve history and persist notification settings wit
       const before = await messageRepo.create({ conversationId: conversation.id, direction: "IN", providerMessageId: "before_qualification", text: "Before qualification", rawPayload: {} });
       await inquiryRepo.updateStatus(next.id, InquiryStatus.QUALIFIED);
       assert.equal((await prisma.contact.findUniqueOrThrow({ where: { id: "legacy_contact" } })).incomingNotificationCycle, 1);
-      // Delayed old messages cannot consume the rearmed cycle.
-      assert.equal(await notificationRepo.claimCycleForMessage(before.id), false);
-      const first = await messageRepo.create({ conversationId: conversation.id, direction: "IN", providerMessageId: "first_followup", text: "Followup", rawPayload: {} });
-      const second = await messageRepo.create({ conversationId: conversation.id, direction: "IN", providerMessageId: "second_followup", text: "Another message", rawPayload: {} });
-      const cycleClaims = await Promise.all([notificationRepo.claimCycleForMessage(first.id), notificationRepo.claimCycleForMessage(second.id)]);
-      assert.equal(cycleClaims.filter(Boolean).length, 1);
-      assert.equal(await new PrismaIncomingNotificationRepository().claimCycleForMessage(second.id), false);
+      const deliveriesFor = (messageId: string) => prisma.incomingMessageNotification.findMany({ where: { messageId }, orderBy: { recipient: "asc" } });
+      assert.deepEqual(await deliveriesFor(before.id), []);
+      const followups = await Promise.all(["first_followup", "second_followup"].map(providerMessageId =>
+        messageRepo.create({ conversationId: conversation.id, direction: "IN", providerMessageId, text: "Followup", rawPayload: {} })
+      ));
+      const batches = await Promise.all(followups.map(item => deliveriesFor(item.id)));
+      assert.deepEqual(batches.map(items => items.length).sort(), [0, 2]);
+      const [delivery] = batches.find(items => items.length)!;
+      const claims = await Promise.all([notificationRepo.claimDelivery(delivery.id), notificationRepo.claimDelivery(delivery.id)]);
+      assert.equal(claims.filter(Boolean).length, 1);
+      await notificationRepo.finishDelivery(delivery.id, { status: "SENT", providerMessageId: "wamid_accepted" });
+      assert.equal((await prisma.incomingMessageNotification.findUniqueOrThrow({ where: { id: delivery.id } })).status, "SENT");
       await inquiryRepo.updateStatus(next.id, InquiryStatus.QUALIFIED);
       await inquiryRepo.updateStatus(next.id, InquiryStatus.CLOSED);
       assert.equal((await prisma.contact.findUniqueOrThrow({ where: { id: "legacy_contact" } })).incomingNotificationCycle, 1);
@@ -116,19 +140,31 @@ test("additive migrations preserve history and persist notification settings wit
       await Promise.all([inquiryRepo.updateStatus(automatic.id, InquiryStatus.CLOSED), inquiryRepo.updateStatus(automatic.id, InquiryStatus.CLOSED)]);
       assert.equal((await prisma.contact.findUniqueOrThrow({ where: { id: "legacy_contact" } })).incomingNotificationCycle, 2);
       const afterAutomatic = await messageRepo.create({ conversationId: conversation.id, direction: "IN", text: "After automatic completion", rawPayload: {} });
-      assert.ok(await notificationRepo.claimCycleForMessage(afterAutomatic.id));
-      assert.equal(await notificationRepo.claimCycleForMessage(afterAutomatic.id), false);
+      assert.equal((await deliveriesFor(afterAutomatic.id)).length, 2);
       await prisma.contact.create({ data: { id: "independent_contact", waId: "525566666666", fullName: "Otro contacto", phoneE164: "+525566666666" } });
       const independent = await prisma.conversation.create({ data: { contactId: "independent_contact", provider: "META" } });
       const independentMessage = await messageRepo.create({ conversationId: independent.id, direction: "IN", text: "Independent contact", rawPayload: {} });
-      assert.ok(await notificationRepo.claimCycleForMessage(independentMessage.id));
+      assert.equal((await deliveriesFor(independentMessage.id)).length, 2);
       const { PrismaContactRepository } = await import("../src/infrastructure/repositories/PrismaContactRepository.js");
       await new PrismaContactRepository().deleteWithRelations("legacy_contact");
-      assert.equal(await prisma.incomingMessageNotification.count(), 0);
+      assert.equal(await prisma.incomingMessageNotification.count(), 2);
+      assert.equal(await prisma.notificationEvent.count(), 0);
       assert.deepEqual(await notificationRepo.getSettings(), settings);
-      await notificationRepo.saveSettings({ recipients: [] });
-      assert.deepEqual(await notificationRepo.getSettings(), { recipients: [] });
-      assert.equal((await prisma.incomingNotificationSettings.findUniqueOrThrow({ where: { id: "incoming-whatsapp" } })).enabled, false);
+      await prisma.incomingNotificationSettings.delete({ where: { id: "incoming-whatsapp" } });
+      const distinctOwner = new PrismaIncomingNotificationRepository("whatsapp:+525599999999");
+      const ownerOnly = { recipients: [{ phone: "525599999999", firstMessage: false, newProspect: true }] };
+      assert.deepEqual(await Promise.all([distinctOwner.getSettings(), distinctOwner.getSettings()]), [ownerOnly, ownerOnly]);
+      await distinctOwner.saveSettings({ recipients: [] });
+      assert.deepEqual(await distinctOwner.getSettings(), { recipients: [] });
+
+      const tenExisting = Array.from({ length: 10 }, (_, index) => ({
+        phone: String(525511111100 + index), firstMessage: true, newProspect: false
+      }));
+      await prisma.incomingNotificationSettings.update({
+        where: { id: "incoming-whatsapp" },
+        data: { recipientPreferences: tenExisting, ownerRecipientImported: false }
+      });
+      assert.deepEqual(await distinctOwner.getSettings(), { recipients: [...tenExisting, ...ownerOnly.recipients] });
     } finally { await repositoryClient.$disconnect(); }
 
   } finally {

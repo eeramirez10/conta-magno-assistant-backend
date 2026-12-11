@@ -4,24 +4,14 @@ import { Env } from "../../infrastructure/config/env.js";
 import { EmailClient } from "../../infrastructure/integrations/email/EmailClient.js";
 import { TwilioWhatsAppClient } from "../../infrastructure/integrations/whatsapp/twilio/TwilioWhatsAppClient.js";
 import { logger } from "../../infrastructure/logging/logger.js";
-import { MetaWhatsAppClient } from '../../infrastructure/integrations/whatsapp/meta/MetaWhatsAppClient.js';
-
-interface notifyOwnerLeadTemplatePayload {
-  inquiryId: string;
-  folio: string;
-  fullName: string;
-  phoneE164: string;
-  email: string;
-  mainNeed: string;
-  recommendedPlan: string;
-}
+import { IncomingNotificationApplicationService, QualifiedLeadFields } from "./IncomingNotificationApplicationService.js";
 
 export class NotificationApplicationService {
   constructor(
     private readonly notificationRepository: INotificationRepository,
     private readonly emailClient: EmailClient,
     private readonly twilioClient: TwilioWhatsAppClient,
-    private readonly metaClient: MetaWhatsAppClient
+    private readonly whatsAppNotifications: IncomingNotificationApplicationService
   ) { }
 
   public async notifyLeadCreated(payload: {
@@ -31,9 +21,7 @@ export class NotificationApplicationService {
     mainNeed: string | null;
   }): Promise<void> {
     const message = `Nuevo lead ${payload.folio}. Tel: ${payload.contactPhone}. Necesidad: ${payload.mainNeed ?? "pendiente"}.`;
-
-
-    await this.dispatch(NotificationEventType.LEAD_CREATED, payload.inquiryId, message);
+    await this.sendEmail(NotificationEventType.LEAD_CREATED, payload.inquiryId, message);
   }
 
   public async notifyLeadUpdated(payload: {
@@ -54,55 +42,25 @@ export class NotificationApplicationService {
     await this.dispatch(NotificationEventType.APPOINTMENT_REQUESTED, payload.inquiryId, message);
   }
 
-
-  public async notifyOwnerLeadTemplate(payload: notifyOwnerLeadTemplatePayload) {
-    if (!Env.adminWhatsAppTo || !Env.metaOwnerLeadTemplateName) {
-      return;
-    }
-
-    const alreadySent = await this.notificationRepository.hasEvent({
-      inquiryid: payload.inquiryId,
-      eventType: NotificationEventType.OWNER_LEAD_TEMPLATE_SENT,
-      channel: "WHATSAPP"
-    })
-
-    if (alreadySent) return
-
-
-    const waEvent = await this.notificationRepository.create({
-      inquiryId: payload.inquiryId,
-      eventType: NotificationEventType.OWNER_LEAD_TEMPLATE_SENT,
-      channel: "WHATSAPP",
-      payload: {
-        to: Env.adminWhatsAppTo,
-        templateName: Env.metaOwnerLeadTemplateName,
-        folio: payload.folio,
-        fullName: payload.fullName,
-        phoneE164: payload.phoneE164,
-        email: payload.email,
-        mainNeed: payload.mainNeed,
-        recommendedPlan: payload.recommendedPlan
-      }
-    });
-
+  public async notifyOwnerLeadTemplate(payload: QualifiedLeadFields & { inquiryId: string }): Promise<void> {
+    if (!this.whatsAppNotifications.canSend("newProspect")) return;
     try {
-      await this.metaClient.sendTemplate({
-        toWaId: Env.adminWhatsAppTo,
-        templateName: Env.metaOwnerLeadTemplateName,
-        languageCode: Env.metaOwnerLeadTemplateLang,
-        bodyParameters: [
-          payload.folio,
-          payload.fullName,
-          payload.phoneE164,
-          payload.email,
-          payload.mainNeed,
-          payload.recommendedPlan
-        ]
-      });
-
-      await this.notificationRepository.markSent(waEvent.id);
+      const { inquiryId, ...lead } = payload;
+      const { recipients } = await this.whatsAppNotifications.getSettings();
+      await Promise.all(recipients.filter(item => item.newProspect).map(async ({ phone }) => {
+        try {
+          const eventId = await this.notificationRepository.claimQualifiedLeadDelivery(inquiryId, phone, {
+            ...lead, to: phone, templateName: Env.metaOwnerLeadTemplateName
+          });
+          if (!eventId) return;
+          await this.whatsAppNotifications.sendQualifiedLead(phone, lead);
+          await this.notificationRepository.markSent(eventId);
+        } catch (error) {
+          logger.error({ inquiryId, errorType: error instanceof Error ? error.name : "Unknown" }, "Qualified lead WhatsApp notification failed");
+        }
+      }));
     } catch (error) {
-      logger.error({ error, payload }, "Error enviando template de lead al dueño");
+      logger.error({ inquiryId: payload.inquiryId, errorType: error instanceof Error ? error.name : "Unknown" }, "Qualified lead WhatsApp notification unavailable");
     }
   }
 
@@ -123,6 +81,10 @@ export class NotificationApplicationService {
       logger.error({ error }, "Error enviando notificación WhatsApp");
     }
 
+    await this.sendEmail(eventType, inquiryId, text);
+  }
+
+  private async sendEmail(eventType: NotificationEventType, inquiryId: string, text: string): Promise<void> {
     const emailEvent = await this.notificationRepository.create({
       inquiryId,
       eventType,

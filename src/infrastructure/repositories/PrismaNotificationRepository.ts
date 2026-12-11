@@ -1,4 +1,4 @@
-import Prisma from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { NotificationEvent } from "../../domain/entities/NotificationEvent.js";
 
 import { INotificationRepository } from "../../domain/repositories/INotificationRepository.js";
@@ -31,18 +31,18 @@ function mapEvent(row: {
 export class PrismaNotificationRepository implements INotificationRepository {
 
 
-  public async hasEvent(payload: { inquiryid: string; eventType: NotificationEventType; channel: "EMAIL" | "WHATSAPP"; }): Promise<boolean> {
-   const row = await prisma.notificationEvent.findFirst({
-    where:{
-      inquiryId:payload.inquiryid,
-      eventType:payload.eventType as unknown as Prisma.NotificationEventType,
-      channel: payload.channel
-    },
-    select:{ id: true}
-   })
-
-   return Boolean(row)
+  public async claimQualifiedLeadDelivery(inquiryId: string, recipient: string, payload: Record<string, unknown>): Promise<string | null> {
+    try {
+      const event = await prisma.notificationEvent.create({
+        data: { inquiryId, recipient, eventType: "OWNER_LEAD_TEMPLATE_SENT", channel: "WHATSAPP", payload: payload as InputJsonValue }
+      });
+      return event.id;
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") return null;
+      throw error;
+    }
   }
+
   public async create(payload: {
     inquiryId: string;
     eventType: NotificationEventType;
@@ -52,9 +52,9 @@ export class PrismaNotificationRepository implements INotificationRepository {
     const row = await prisma.notificationEvent.create({
       data: {
         inquiryId: payload.inquiryId,
-        eventType: payload.eventType as unknown as Prisma.NotificationEventType,
+        eventType: payload.eventType,
         channel: payload.channel,
-        payload: payload.payload as unknown as Prisma.Prisma.NullTypes.JsonNull | InputJsonValue
+        payload: payload.payload as InputJsonValue
       }
     });
 

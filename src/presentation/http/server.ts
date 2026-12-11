@@ -94,11 +94,12 @@ const inquiryService = new InquiryApplicationService(
   appointmentRepository,
   new InquiryDomainService()
 );
+const incomingNotifications = new IncomingNotificationApplicationService(new PrismaIncomingNotificationRepository(), new MetaWhatsAppClient());
 const notificationService = new NotificationApplicationService(
   notificationRepository,
   new EmailClient(),
   new TwilioWhatsAppClient(),
-  new MetaWhatsAppClient()
+  incomingNotifications
 );
 
 const toolRouterService = new AssistantToolRouterService(
@@ -108,7 +109,6 @@ const toolRouterService = new AssistantToolRouterService(
   notificationService
 );
 
-const incomingNotifications = new IncomingNotificationApplicationService(new PrismaIncomingNotificationRepository(), new MetaWhatsAppClient());
 const settingsController = new SettingsAdminController(incomingNotifications);
 
 const orchestratorService = new AssistantOrchestratorService(
@@ -117,8 +117,7 @@ const orchestratorService = new AssistantOrchestratorService(
   conversationService,
   inquiryService,
   notificationService,
-  toolRouterService,
-  incomingNotifications
+  toolRouterService
 );
 
 const chatRuntime = new ChatRuntime(conversationService, contactService, orchestratorService, new MetaWhatsAppProviderAdapter(new MetaWhatsAppClient()), realtimePublisher, incomingNotifications);

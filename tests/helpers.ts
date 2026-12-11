@@ -104,13 +104,11 @@ export function fixture() {
     notifyOwnerLeadTemplate: async (payload: any) => { effects.ownerTemplates++; ownerTemplatePayloads.push(payload); }
   };
   const router = new AssistantToolRouterService(contactService, conversationService, inquiryService, notifications);
-  const incomingAlerts: Array<{ messageId: string; senderWaId: string; senderName: string }> = [];
-  const incomingNotifications = { notifyMessage: async (payload: typeof incomingAlerts[number]) => { incomingAlerts.push(payload); } };
-  const orchestrator = new AssistantOrchestratorService(remote.client, contactService, conversationService, inquiryService, notifications, router, incomingNotifications);
+  const orchestrator = new AssistantOrchestratorService(remote.client, contactService, conversationService, inquiryService, notifications, router);
   const sent: string[] = [];
   const provider: any = { sendTextMessage: async (_wa: string, text: string) => { sent.push(text); return { providerMessageId: `sent_${sent.length}` }; } };
   const incoming = (id: string, text = id): any => ({ waId: contact.waId, text, provider: "META", providerMessageId: id, rawPayload: {}, messageType: "text" });
-  return { remote, contact, conversation, inquiry, messages, effects, contactService, conversationService, inquiryService, router, orchestrator, provider, incoming, sent, incomingAlerts, incomingNotifications, ownerTemplatePayloads, updatedNotificationPayloads };
+  return { remote, contact, conversation, inquiry, messages, effects, contactService, conversationService, inquiryService, router, orchestrator, provider, incoming, sent, ownerTemplatePayloads, updatedNotificationPayloads };
 }
 
 export function deferred<T = void>() {
