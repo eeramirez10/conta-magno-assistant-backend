@@ -74,9 +74,17 @@ export class ChatRuntime {
     const content: any[] = [];
     for(const attachment of incoming.attachments) content.push(...await this.readAttachment(attachment.id,conversationId));
     if(!await shouldContinue()) return {proceed:false,replyText:null};
-    const result = parseScopeAssessment(await this.assess(scopeInstructions, [...content,{type:'input_text',text:JSON.stringify({state,catalog:contaMagnoCommercialCatalog,messages:messages.slice(0,cutoff+1).slice(-100).map(m=>({direction:m.direction,text:m.text,attachments:m.attachments.map(a=>({name:a.name,transcript:a.transcript,error:a.error}))}))})}], scopeSchema));
+    const recentMessages = messages.slice(0, cutoff + 1).slice(-100).map(message => ({
+      direction: message.direction,
+      text: message.text,
+      attachments: message.attachments.map(({ name, transcript, error }) => ({ name, transcript, error }))
+    }));
+    content.push({
+      type: 'input_text',
+      text: JSON.stringify({ state, catalog: contaMagnoCommercialCatalog, messages: recentMessages })
+    });
+    const result = parseScopeAssessment(await this.assess(scopeInstructions, content, scopeSchema(state)), state);
     if(!await shouldContinue()) return {proceed:false,replyText:null};
-    if(state==='ACTIVE' && result.decision==='OUT_OF_SCOPE' && !result.replyText) throw new Error('Aviso de alcance ausente');
     const next = scopeTransition(state,result.decision);
     await prisma.$transaction([
       prisma.conversationScopeControl.upsert({where:{conversationId},create:{conversationId,state:next},update:{state:next}}),

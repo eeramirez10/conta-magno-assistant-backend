@@ -98,13 +98,15 @@ test('chat runtime persists moderation, attachments, single-use links and contro
   // Read-only AI decisions persist across runtime instances, including approved numbers.
   const aiCreate=internal.ai.responses.create;
   let scopeDecision='OUT_OF_SCOPE';
-  internal.ai.responses.create=async()=>({status:'completed',output_text:JSON.stringify({decision:scopeDecision,replyText:scopeDecision==='OUT_OF_SCOPE'?'Aviso del modelo':null})});
+  let scopeReply: string | null = 'Aviso del modelo';
+  internal.ai.responses.create=async()=>({status:'completed',output_text:JSON.stringify({assessment:{decision:scopeDecision,replyText:scopeReply}})});
   const scopeMessage=async(text:string)=>prisma.message.create({data:{conversationId:c.id,direction:'IN',text,rawPayload:{}}});
   const firstScope=await scopeMessage('Tema personal');
   assert.equal((await runtime.scopeGate(c.id,firstScope.id,async()=>true)).replyText,'Aviso del modelo');
   assert.equal((await runtime.scopeGate(c.id,firstScope.id,async()=>true)).replyText,null);
   const restarted=new ChatRuntime(conversations,contacts,{} as any,{} as any,{conversationUpdated:()=>{}} as any,{} as any);
   (restarted as any).ai=internal.ai;
+  scopeReply=null;
   const secondScope=await scopeMessage('Insistencia personal');
   assert.equal((await restarted.scopeGate(c.id,secondScope.id,async()=>true)).replyText,null);
   assert.equal((await runtime.state(c.id)).scopeControl.state,'PAUSED');

@@ -8,8 +8,17 @@ test('scope warning, silence, unreadable preservation and relevant recovery use 
  assert.equal(scopeTransition('PAUSED','OUT_OF_SCOPE'),'PAUSED');
  assert.equal(scopeTransition('PAUSED','UNREADABLE'),'PAUSED');
  assert.equal(scopeTransition('PAUSED','IN_SCOPE'),'ACTIVE');
- assert.throws(()=>parseScopeAssessment({decision:'arbitrary',replyText:null}));
- assert.throws(()=>parseScopeAssessment({decision:'IN_SCOPE',replyText:'invalid'}));
+ assert.throws(()=>parseScopeAssessment({assessment:{decision:'arbitrary',replyText:null}},'ACTIVE'));
+ assert.throws(()=>parseScopeAssessment({assessment:{decision:'IN_SCOPE',replyText:'invalid'}},'ACTIVE'));
+});
+test('only the active scope can send an out-of-scope warning', () => {
+ const missingWarning = { assessment: { decision: 'OUT_OF_SCOPE', replyText: null } };
+ assert.throws(() => parseScopeAssessment(missingWarning, 'ACTIVE'), /Aviso de alcance ausente/);
+ assert.deepEqual(parseScopeAssessment(missingWarning, 'WARNED'), missingWarning.assessment);
+
+ const warning = { assessment: { decision: 'OUT_OF_SCOPE', replyText: 'Puedo orientarte sobre los servicios de Conta Magno.' } };
+ assert.deepEqual(parseScopeAssessment(warning, 'ACTIVE'), warning.assessment);
+ assert.throws(() => parseScopeAssessment(warning, 'PAUSED'), /Evaluación de alcance inválida/);
 });
 test('scope gate runs before lead creation and does not call commercial tools while silent',async()=>{
  const f=fixture();let turn=0;
