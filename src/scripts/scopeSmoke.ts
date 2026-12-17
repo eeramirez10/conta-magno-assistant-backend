@@ -57,4 +57,41 @@ try{
  assert.equal(choice.output.extractedFields.clientType,undefined);
  assert.match(choice.output.replyText,/CFO|financier|flujo|rentabilidad/i);
  console.log(JSON.stringify({serviceChoice:choice.output.replyText}));
+
+ if (!process.argv.includes('--welcome-only')) {
+  const identity: ScopeMessage = { direction: 'IN', text: '¿Es una IA con la que hablo ahora?' };
+  const history: ScopeMessage[] = [
+   { direction: 'OUT', text: '¿Cuál es tu correo electrónico?' }, identity
+  ];
+  await checkScope(history, 'ACTIVE', 'IN_SCOPE');
+  await ai.conversations.items.create(remote, { items: [
+   { type: 'message', role: 'assistant', content: history[0].text },
+   { type: 'message', role: 'user', content: identity.text }
+  ] });
+  const turn = {
+   conversationId: remote, prompt: contaMagnoAssistantPrompt,
+   contextJson: { conversation: { stage: 'QUALIFYING', isFirstReply: false, flowCompleted: false }, commercialCatalog: contaMagnoCommercialCatalog },
+   shouldContinue: async () => true,
+   onToolCall: async () => ({ ok: false, error: 'Prueba sintética sin efectos externos' })
+  };
+  const offer = (await client.runResponse(turn)).output;
+  assert.match(offer.replyText, /asistente virtual|inteligencia artificial|\bIA\b/i);
+  assert.match(offer.replyText, /contador/i);
+  assert.doesNotMatch(offer.replyText, /correo electrónico/i);
+  assert.notEqual(offer.extractedFields.needsHuman, true);
+  assert.equal(offer.nextStage, 'QUALIFYING');
+  console.log(JSON.stringify({ accountantOffer: offer.replyText }));
+
+  const acceptance: ScopeMessage = { direction: 'IN', text: 'Sí, por favor.' };
+  await checkScope([...history, { direction: 'OUT', text: offer.replyText }, acceptance], 'ACTIVE', 'IN_SCOPE');
+  await ai.conversations.items.create(remote, { items: [
+   { type: 'message', role: 'user', content: acceptance.text }
+  ] });
+  const requested = (await client.runResponse(turn)).output;
+  assert.equal(requested.extractedFields.needsHuman, true);
+  assert.equal(requested.nextStage, 'PENDING_HUMAN');
+  assert.match(requested.replyText, /contador|equipo/i);
+  assert.doesNotMatch(requested.replyText, /[¿?]/);
+  console.log(JSON.stringify({ accountantConfirmation: requested.replyText }));
+ }
 }finally{if(remote)await client.deleteConversation(remote)}

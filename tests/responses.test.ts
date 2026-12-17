@@ -84,6 +84,7 @@ for (const [name, invalid] of [
   ["invalid stage", response(finalOutput("INVALID"))],
   ["disabled scheduling stage", response(finalOutput("SCHEDULING"))],
   ["unstructured tax classification", response(finalOutput("QUALIFYING", { clientType: "No tengo RFC" }))],
+  ["accountant request without handoff", response(finalOutput("QUALIFYING", { needsHuman: true }))],
   ["empty reply", response({ ...finalOutput(), replyText: " " })],
   ["embedded tools", response({ ...finalOutput(), toolCalls: [] } as any)]
 ] as const) test(`rejects ${name} before delivery`, async () => {

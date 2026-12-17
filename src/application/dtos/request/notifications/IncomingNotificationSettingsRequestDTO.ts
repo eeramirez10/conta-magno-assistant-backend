@@ -29,8 +29,13 @@ export class IncomingNotificationSettingsRequestDTO {
       if (typeof value.firstMessage !== "boolean" || typeof value.newProspect !== "boolean") {
         return ["Configura ambos avisos para cada número destinatario"];
       }
+      if (value.accountantRequest !== undefined && typeof value.accountantRequest !== "boolean") {
+        return ["La preferencia de solicitar un contador debe estar activa o desactivada"];
+      }
       if (recipients.has(phone)) return ["Cada número destinatario debe aparecer una sola vez"];
-      recipients.set(phone, { phone, firstMessage: value.firstMessage, newProspect: value.newProspect });
+      const recipient: NotificationRecipient = { phone, firstMessage: value.firstMessage, newProspect: value.newProspect };
+      if (typeof value.accountantRequest === "boolean") recipient.accountantRequest = value.accountantRequest;
+      recipients.set(phone, recipient);
     }
     return [undefined, { recipients: [...recipients.values()] }];
   }

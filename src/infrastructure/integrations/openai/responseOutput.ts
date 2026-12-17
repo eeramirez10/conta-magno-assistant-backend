@@ -56,6 +56,9 @@ export function parseAssistantOutput(raw: string): AssistantStructuredOutput {
     throw new Error("clientType inválido: se requiere un código del catálogo o null");
   }
   if (fields.needsHuman !== null && typeof fields.needsHuman !== "boolean") throw new Error("needsHuman inválido");
+  if (fields.needsHuman === true && output.nextStage !== ConversationStage.PENDING_HUMAN) {
+    throw new Error("La solicitud de un contador requiere la etapa PENDING_HUMAN");
+  }
   return {
     replyText: output.replyText,
     nextStage: output.nextStage as ConversationStage,

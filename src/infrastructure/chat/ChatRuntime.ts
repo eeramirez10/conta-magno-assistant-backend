@@ -18,7 +18,7 @@ import type { IWhatsAppProvider, UnifiedIncomingMessage } from '../adapters/mess
 import type { IRealtimePublisher } from '../../application/ports/IRealtimePublisher.js';
 import type { IncomingNotificationApplicationService } from '../../application/services/IncomingNotificationApplicationService.js';
 import { logger } from '../logging/logger.js';
-import { lockIncomingNotificationCycle, reserveIncomingNotifications } from '../repositories/PrismaIncomingNotificationRepository.js';
+import { lockIncomingNotificationCycle, requestAccountant, reserveIncomingNotifications } from '../repositories/PrismaIncomingNotificationRepository.js';
 
 const execute = promisify(execFile);
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -96,6 +96,11 @@ export class ChatRuntime {
   async attachmentContext(messageId: string) {
     const items = await prisma.chatAttachment.findMany({ where: { messageId } });
     return items.length ? '\nAdjuntos (usa readConversationAttachment para leerlos): ' + JSON.stringify(items.map(a => ({ attachmentId: a.id, name: a.name, status: a.status, transcript: a.transcript, error: a.error }))) : '';
+  }
+  async requestAccountant(conversationId: string, messageId: string) {
+    const accepted = await requestAccountant(conversationId, messageId);
+    if (accepted) this.realtime.conversationUpdated(conversationId);
+    return accepted;
   }
   async start() {
     await mkdir(this.storage, { recursive: true, mode: 0o700 });

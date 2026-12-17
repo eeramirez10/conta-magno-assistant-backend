@@ -1,9 +1,11 @@
-export type NotificationType = "firstMessage" | "newProspect";
+export const notificationTypes = ["firstMessage", "newProspect", "accountantRequest"] as const;
+export type NotificationType = typeof notificationTypes[number];
 
 export type NotificationRecipient = {
   phone: string;
   firstMessage: boolean;
   newProspect: boolean;
+  accountantRequest?: boolean;
 };
 
 export type IncomingNotificationSettings = {
@@ -14,6 +16,7 @@ export const defaultIncomingNotificationSettings: IncomingNotificationSettings =
 
 export type PendingIncomingNotification = {
   id: string;
+  kind: Exclude<NotificationType, "newProspect">;
   recipient: string;
   senderName: string;
   senderWaId: string;

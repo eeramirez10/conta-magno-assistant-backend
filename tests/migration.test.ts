@@ -25,6 +25,7 @@ test("additive migrations preserve history and persist notification settings wit
     await rm(join(temp, "migrations/20261005000000_incoming_notification_cycles"), { recursive: true });
     await rm(join(temp, "migrations/20261210000000_internal_blocking"), { recursive: true });
     await rm(join(temp, "migrations/20261211000000_notification_recipient_preferences"), { recursive: true });
+    await rm(join(temp, "migrations/20261216205000_accountant_request_notifications"), { recursive: true });
     const schema = (await readFile(join(temp, "schema.prisma"), "utf8"))
       .replace(/^.*openAiConversationId.*\n/m, "").replace(/^.*openAiSyncedAt.*\n/m, "")
       .replace(/^.*incomingNotifications.*\n/m, "")
@@ -82,11 +83,11 @@ test("additive migrations preserve history and persist notification settings wit
       assert.equal((await messageRepo.listByConversationId(conversation.id))[0].openAiSyncedAt?.getTime(), at.getTime());
       await conversationRepo.updateStage(conversation.id, "PENDING_HUMAN" as any);
       assert.equal((await conversationRepo.updateStageUnlessHumanControls(conversation.id, "COMPLETED" as any)).stage, "PENDING_HUMAN");
-      const { PrismaIncomingNotificationRepository } = await import("../src/infrastructure/repositories/PrismaIncomingNotificationRepository.js");
+      const { PrismaIncomingNotificationRepository, requestAccountant } = await import("../src/infrastructure/repositories/PrismaIncomingNotificationRepository.js");
       const notificationRepo = new PrismaIncomingNotificationRepository("whatsapp:+525522222222");
       const migrated = { recipients: [
-        { phone: "525511111111", firstMessage: true, newProspect: false },
-        { phone: "525522222222", firstMessage: true, newProspect: true }
+        { phone: "525511111111", firstMessage: true, newProspect: false, accountantRequest: true },
+        { phone: "525522222222", firstMessage: true, newProspect: true, accountantRequest: true }
       ] };
       assert.deepEqual(await Promise.all([notificationRepo.getSettings(), notificationRepo.getSettings()]), [migrated, migrated]);
       assert.deepEqual(await new PrismaIncomingNotificationRepository("whatsapp:+525599999999").getSettings(), migrated);
@@ -94,8 +95,8 @@ test("additive migrations preserve history and persist notification settings wit
       assert.equal((await prisma.incomingMessageNotification.findUniqueOrThrow({ where: { id: "legacy_in_flight" } })).status, "SENDING");
       const settings = { recipients: [
         ...migrated.recipients,
-        { phone: "525533333333", firstMessage: false, newProspect: true },
-        { phone: "525544444444", firstMessage: false, newProspect: false }
+        { phone: "525533333333", firstMessage: false, newProspect: true, accountantRequest: true },
+        { phone: "525544444444", firstMessage: false, newProspect: false, accountantRequest: true }
       ] };
       await notificationRepo.saveSettings(settings);
       await prisma.incomingNotificationSettings.update({ where: { id: "incoming-whatsapp" }, data: {
@@ -152,19 +153,41 @@ test("additive migrations preserve history and persist notification settings wit
       assert.deepEqual(await notificationRepo.getSettings(), settings);
       await prisma.incomingNotificationSettings.delete({ where: { id: "incoming-whatsapp" } });
       const distinctOwner = new PrismaIncomingNotificationRepository("whatsapp:+525599999999");
-      const ownerOnly = { recipients: [{ phone: "525599999999", firstMessage: false, newProspect: true }] };
+      const ownerOnly = { recipients: [{ phone: "525599999999", firstMessage: false, newProspect: true, accountantRequest: true }] };
       assert.deepEqual(await Promise.all([distinctOwner.getSettings(), distinctOwner.getSettings()]), [ownerOnly, ownerOnly]);
       await distinctOwner.saveSettings({ recipients: [] });
       assert.deepEqual(await distinctOwner.getSettings(), { recipients: [] });
 
       const tenExisting = Array.from({ length: 10 }, (_, index) => ({
-        phone: String(525511111100 + index), firstMessage: true, newProspect: false
+        phone: String(525511111100 + index), firstMessage: true, newProspect: false, accountantRequest: true
       }));
       await prisma.incomingNotificationSettings.update({
         where: { id: "incoming-whatsapp" },
         data: { recipientPreferences: tenExisting, ownerRecipientImported: false }
       });
       assert.deepEqual(await distinctOwner.getSettings(), { recipients: [...tenExisting, ...ownerOnly.recipients] });
+
+      const recipients = [
+        migrated.recipients[0],
+        { ...migrated.recipients[1], accountantRequest: false },
+        { phone: "525566666666", firstMessage: false, newProspect: false, accountantRequest: true }
+      ];
+      await notificationRepo.saveSettings({ recipients });
+      const legacyPayload = recipients.map(({ phone, firstMessage, newProspect }) => ({ phone, firstMessage, newProspect }));
+      assert.deepEqual(await notificationRepo.saveSettings({ recipients: legacyPayload }), { recipients });
+      await conversationRepo.updateStage(independent.id, "COMPLETED" as any);
+      const requests = await Promise.all([
+        requestAccountant(independent.id, independentMessage.id),
+        requestAccountant(independent.id, independentMessage.id)
+      ]);
+      assert.equal(requests.filter(Boolean).length, 1);
+      assert.equal((await conversationRepo.findById(independent.id))?.stage, "PENDING_HUMAN");
+      const deliveries = await deliveriesFor(independentMessage.id);
+      assert.equal(deliveries.filter(item => item.kind === "firstMessage").length, 2);
+      assert.deepEqual(deliveries.filter(item => item.kind === "accountantRequest").map(item => item.recipient), [recipients[0].phone]);
+      await conversationRepo.updateStage(independent.id, "QUALIFYING" as any);
+      assert.equal(await requestAccountant(independent.id, independentMessage.id), false);
+      assert.equal((await conversationRepo.findById(independent.id))?.stage, "QUALIFYING");
     } finally { await repositoryClient.$disconnect(); }
 
   } finally {

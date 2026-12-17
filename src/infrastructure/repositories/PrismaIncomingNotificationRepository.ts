@@ -6,7 +6,8 @@ import { prisma } from "../database/prisma.js";
 
 const settingsId = "incoming-whatsapp";
 const settingsWhere = { id: settingsId };
-const recipientsFrom = (value: Prisma.JsonValue | undefined) => (value ?? []) as NotificationRecipient[];
+const recipientsFrom = (value: Prisma.JsonValue | undefined) =>
+  ((value ?? []) as NotificationRecipient[]).map(item => ({ ...item, accountantRequest: item.accountantRequest ?? true }));
 
 // Serialize message ingestion with qualification's cycle reset for this contact.
 export async function lockIncomingNotificationCycle(tx: Prisma.TransactionClient, contactId: string): Promise<number> {
@@ -48,6 +49,40 @@ export async function reserveIncomingNotifications(
   });
 }
 
+export async function requestAccountant(conversationId: string, messageId: string): Promise<boolean> {
+  return prisma.$transaction(async tx => {
+    const claimed = await tx.$executeRaw`
+      UPDATE "Message" SET "rawPayload" = "rawPayload" || '{"accountantRequested":true}'::jsonb
+      WHERE id = ${messageId} AND "conversationId" = ${conversationId} AND direction = 'IN'
+        AND "rawPayload"->>'accountantRequested' IS DISTINCT FROM 'true'
+    `;
+    if (!claimed) return false;
+
+    const waiting = await tx.conversation.updateMany({
+      where: { id: conversationId, status: "OPEN", stage: { not: "PENDING_HUMAN" } },
+      data: { stage: "PENDING_HUMAN" }
+    });
+    if (!waiting.count) return false;
+
+    const { contact } = await tx.conversation.findUniqueOrThrow({
+      where: { id: conversationId },
+      select: { contact: { select: { waId: true, fullName: true } } }
+    });
+    const settings = await tx.incomingNotificationSettings.findUnique({ where: settingsWhere });
+    const sender = normalizeNotificationPhone(contact.waId);
+    const recipients = recipientsFrom(settings?.recipientPreferences).filter(item => item.accountantRequest && item.phone !== sender);
+    if (recipients.length) {
+      await tx.incomingMessageNotification.createMany({
+        data: recipients.map(({ phone }) => ({
+          messageId, recipient: phone, senderName: contact.fullName, kind: "accountantRequest"
+        })),
+        skipDuplicates: true
+      });
+    }
+    return true;
+  });
+}
+
 export class PrismaIncomingNotificationRepository implements IIncomingNotificationRepository {
   constructor(private readonly legacyOwnerRecipient = Env.adminWhatsAppTo) {}
 
@@ -67,7 +102,7 @@ export class PrismaIncomingNotificationRepository implements IIncomingNotificati
         const recipients = recipientsFrom(current.recipientPreferences);
         const existing = recipients.find(item => item.phone === phone);
         if (existing) existing.newProspect = true;
-        else recipients.push({ phone, firstMessage: false, newProspect: true });
+        else recipients.push({ phone, firstMessage: false, newProspect: true, accountantRequest: true });
 
         return tx.incomingNotificationSettings.update({
           where: settingsWhere,
@@ -79,13 +114,18 @@ export class PrismaIncomingNotificationRepository implements IIncomingNotificati
   }
 
   public async saveSettings(settings: IncomingNotificationSettings): Promise<IncomingNotificationSettings> {
-    const data = { recipientPreferences: settings.recipients, ownerRecipientImported: true };
-    await prisma.incomingNotificationSettings.upsert({
-      where: settingsWhere,
-      create: { ...settingsWhere, ...data },
-      update: data
+    return prisma.$transaction(async tx => {
+      const [current] = await tx.$queryRaw<Array<{ recipientPreferences: Prisma.JsonValue }>>`
+        SELECT "recipientPreferences" FROM "IncomingNotificationSettings" WHERE id = ${settingsId} FOR UPDATE
+      `;
+      const previous = new Map(recipientsFrom(current?.recipientPreferences).map(item => [item.phone, item.accountantRequest]));
+      const recipients = settings.recipients.map(item => ({
+        ...item, accountantRequest: item.accountantRequest ?? previous.get(item.phone) ?? true
+      }));
+      const data = { recipientPreferences: recipients, ownerRecipientImported: true };
+      await tx.incomingNotificationSettings.upsert({ where: settingsWhere, create: { ...settingsWhere, ...data }, update: data });
+      return { recipients };
     });
-    return settings;
   }
 
   public async listPending(): Promise<PendingIncomingNotification[]> {
@@ -103,9 +143,9 @@ export class PrismaIncomingNotificationRepository implements IIncomingNotificati
       take: 20,
       include: { message: { select: { conversation: { select: { contact: { select: { id: true, waId: true, fullName: true } } } } } } }
     });
-    return deliveries.map(({ id, recipient, senderName, message }) => {
+    return deliveries.map(({ id, recipient, senderName, kind, message }) => {
       const contact = message.conversation.contact;
-      return { id, recipient, senderName: senderName || contact.fullName, senderWaId: contact.waId, contactId: contact.id };
+      return { id, kind, recipient, senderName: senderName || contact.fullName, senderWaId: contact.waId, contactId: contact.id };
     });
   }
 

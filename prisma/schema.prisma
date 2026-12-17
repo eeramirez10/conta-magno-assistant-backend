@@ -217,6 +217,7 @@ model IncomingMessageNotification {
   id                String   @id @default(cuid())
   messageId         String
   recipient         String
+  kind              QueuedWhatsAppNotificationKind @default(firstMessage)
   senderName        String?
   status            String   @default("PENDING")
   providerMessageId String?
@@ -224,8 +225,13 @@ model IncomingMessageNotification {
   sentAt            DateTime?
   message           Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
 
-  @@unique([messageId, recipient])
+  @@unique([messageId, recipient, kind])
   @@index([status, createdAt])
+}
+
+enum QueuedWhatsAppNotificationKind {
+  firstMessage
+  accountantRequest
 }
 
 model ChatControl {

@@ -46,6 +46,7 @@ export class AssistantOrchestratorService {
   public scopeGate?: (conversationId: string, messageId: string, shouldContinue: () => Promise<boolean>) => Promise<{ proceed: boolean; replyText: string | null }>;
   public attachmentContext?: (messageId: string) => Promise<string>;
   public automationAllowed?: (waId: string, messageId: string) => Promise<boolean>;
+  public requestAccountant?: (conversationId: string, messageId: string) => Promise<boolean>;
 
   public async processSavedIncoming(provider: IWhatsAppProvider, incoming: UnifiedIncomingMessage, messageId: string): Promise<unknown> {
     const contact = await this.contactService.getByWaId({ waId: incoming.waId });
@@ -315,7 +316,8 @@ export class AssistantOrchestratorService {
 
     const nextStage = this.conversationService.stageFromString(assistantResult.output.nextStage);
     const finalStage = isCompletedFlow || !canUpdateInquiry ? ConversationStage.COMPLETED : nextStage;
-    if (canUpdateInquiry && nextStage && await shouldContinue()) {
+    const accountantRequested = extracted.needsHuman === true;
+    if (canUpdateInquiry && !accountantRequested && nextStage && await shouldContinue()) {
       if (nextStage === ConversationStage.COMPLETED) {
         const [statusErr, statusDto] = UpdateInquiryStatusRequestDTO.validate({
           inquiryId: inquiry.id,
@@ -348,6 +350,16 @@ export class AssistantOrchestratorService {
     }
 
     if (!await shouldContinue()) return { ok: true, replyText: "human_control_active", folio: inquiry.folio };
+    if (accountantRequested) {
+      const triggeringMessage = messages.filter(message => message.direction === "IN").at(-1);
+      if (!triggeringMessage || !this.requestAccountant) throw new Error("No se pudo registrar la solicitud de un contador");
+      const accepted = await this.requestAccountant(conversationId, triggeringMessage.id);
+      if (!accepted || this.conversationService.getHumanControlVersion(conversationId) !== controlVersion ||
+        this.contactService.isDeleting(contactId) ||
+        (this.automationAllowed && !await this.automationAllowed(latestItem.incoming.waId, triggeringMessage.id))) {
+        return { ok: true, replyText: "human_control_active", folio: inquiry.folio };
+      }
+    }
     const replyText = assistantResult.output.replyText;
     const sent = await latestItem.provider.sendTextMessage(latestItem.incoming.waId, replyText);
 
@@ -364,7 +376,7 @@ export class AssistantOrchestratorService {
       }
     });
 
-    if (finalStage && await shouldContinue()) {
+    if (!accountantRequested && finalStage && await shouldContinue()) {
       const [error, dto] = UpdateConversationStageRequestDTO.validate({ conversationId, stage: finalStage });
       if (!error && dto) await this.conversationService.updateStage(dto);
     }

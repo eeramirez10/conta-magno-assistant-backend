@@ -130,6 +130,7 @@ realtimeServer.on('connection', socket => {
 orchestratorService.automationAllowed = (waId, messageId) => chatRuntime.allowed(waId, messageId);
 orchestratorService.scopeGate = (conversationId, messageId, shouldContinue) => chatRuntime.scopeGate(conversationId, messageId, shouldContinue);
 orchestratorService.attachmentContext = (id) => chatRuntime.attachmentContext(id);
+orchestratorService.requestAccountant = (conversationId, messageId) => chatRuntime.requestAccountant(conversationId, messageId);
 toolRouterService.readAttachment = (id, conversationId) => chatRuntime.readAttachment(id, conversationId);
 contactService.cleanupAttachments = (ids) => chatRuntime.cleanup(ids);
 app.use(chatCapabilitiesRouter(chatRuntime, authService));

@@ -35,6 +35,7 @@ const sampleLead: QualifiedLeadFields = {
 
 const templates: Record<NotificationType, Template> = {
   firstMessage: { name: Env.metaIncomingMessageTemplateName, languageCode: Env.metaIncomingMessageTemplateLang },
+  accountantRequest: { name: Env.metaIncomingMessageTemplateName, languageCode: Env.metaIncomingMessageTemplateLang },
   newProspect: { name: Env.metaOwnerLeadTemplateName, languageCode: Env.metaOwnerLeadTemplateLang }
 };
 
@@ -69,17 +70,21 @@ export class IncomingNotificationApplicationService {
       const pending = await this.repository.listPending();
       if (!pending.length) return;
       const settings = await this.getSettings();
-      const enabled = new Set(settings.recipients.filter(item => item.firstMessage).map(item => item.phone));
+      const recipients = new Map(settings.recipients.map(item => [item.phone, item]));
       const results = await Promise.allSettled(pending.map(delivery => withContactActivity(delivery.contactId, async () => {
+        const kind = delivery.kind;
+        if (!this.canSend(kind)) return;
         const decision = await this.repository.getPolicyDecision(delivery.senderWaId);
         if (!await this.repository.claimDelivery(delivery.id)) return;
-        if (!enabled.has(delivery.recipient)) {
+        if (!recipients.get(delivery.recipient)?.[kind] ||
+          (kind === "accountantRequest" && (decision === "BLOCKED" || decision === "REVIEW"))) {
           await this.repository.finishDelivery(delivery.id, { status: "SKIPPED" });
           return;
         }
         let providerMessageId: string;
         try {
-          providerMessageId = await this.send("firstMessage", delivery.recipient, this.firstMessageParameters(decision, delivery.senderName, delivery.senderWaId));
+          const label = kind === "accountantRequest" ? "Solicitar un contador" : moderationLabel(decision);
+          providerMessageId = await this.send(kind, delivery.recipient, this.incomingParameters(label, delivery.senderName, delivery.senderWaId));
         } catch (error) {
           await this.repository.finishDelivery(delivery.id, { status: "FAILED" });
           logger.warn({ deliveryId: delivery.id, errorType: error instanceof Error ? error.name : "Unknown",
@@ -105,9 +110,9 @@ export class IncomingNotificationApplicationService {
     if (!this.canSend(type)) throw new NotificationTestUnavailableError("Revisa las credenciales de Meta y la plantilla de este aviso en el backend");
     const recipients = (await this.getSettings()).recipients.filter(item => item[type]);
     if (!recipients.length) throw new NotificationTestUnavailableError("Guarda al menos un número con este aviso activado antes de enviar la prueba");
-    const bodyParameters = type === "firstMessage"
-      ? this.firstMessageParameters("REVIEW", sampleLead.fullName, sampleLead.phoneE164)
-      : qualifiedLeadParameters(sampleLead);
+    const bodyParameters = type === "newProspect"
+      ? qualifiedLeadParameters(sampleLead)
+      : this.incomingParameters(type === "accountantRequest" ? "Solicitar un contador" : "Por revisar", sampleLead.fullName, sampleLead.phoneE164);
 
     return Promise.all(recipients.map(async ({ phone: recipient }) => {
       try {
@@ -120,9 +125,9 @@ export class IncomingNotificationApplicationService {
     }));
   }
 
-  private firstMessageParameters(decision: string | undefined, senderName: string, senderWaId: string): string[] {
+  private incomingParameters(label: string, senderName: string, senderWaId: string): string[] {
     const name = senderName.replace(/\s+/g, " ").trim().slice(0, 200) || "Contacto de WhatsApp";
-    return [`${moderationLabel(decision)} · ${name}`, `+${normalizeNotificationPhone(senderWaId)}`];
+    return [`${label} · ${name}`, `+${normalizeNotificationPhone(senderWaId)}`];
   }
 
   private async send(type: NotificationType, recipient: string, bodyParameters: string[]): Promise<string> {

@@ -92,10 +92,11 @@ Para los demás servicios se conserva:
 
 ## Avisos de WhatsApp
 
-En **Settings / Configuración**, agrega los números del equipo con código de país y guarda sus preferencias. Cada número tiene dos interruptores independientes. Los números nuevos empiezan con **Primer mensaje** activo. El panel permite guardar hasta 10 destinatarios.
+En **Settings / Configuración**, agrega los números del equipo con código de país y guarda sus preferencias. Cada número tiene tres interruptores independientes. Los números nuevos empiezan con **Primer mensaje** y **Solicitar un contador** activos. El panel permite guardar hasta 10 destinatarios.
 
 - **Nuevo prospecto** avisa al completar la calificación automática con los datos requeridos. Usa la plantilla configurada en `META_OWNER_LEAD_TEMPLATE_NAME` y `META_OWNER_LEAD_TEMPLATE_LANG`. Sus seis parámetros de cuerpo son, en orden, el folio, el nombre, el WhatsApp, el correo, la necesidad y el plan recomendado. Cada solicitud puede generar un intento por destinatario.
 - **Primer mensaje** guarda un aviso al recibir el primer mensaje de cada contacto y ciclo. El aviso espera el estado del inbox. Envía `Estado · Nombre del contacto` seguido del número de WhatsApp con código de país en los dos parámetros de cuerpo. El estado es **Prospecto**, **Por revisar** o **Bloqueado**. Funciona con texto y archivos, durante control humano y bajo bloqueo de IA. El remitente se excluye. La primera calificación o cierre de una solicitud habilita el siguiente ciclo.
+- **Solicitar un contador** avisa cuando el prospecto pide o acepta atención humana. Usa la misma plantilla de **Primer mensaje**, con `Solicitar un contador · Nombre del contacto` y su WhatsApp. Se activa inicialmente para los destinatarios configurados. La conversación queda en **Atención humana** aunque queden datos pendientes, con un aviso por destinatario para esa solicitud. Preguntar si está hablando con una IA solo genera la oferta de atención.
 
 Ambas plantillas requieren las credenciales de Meta existentes. Para **Primer mensaje**, conserva la plantilla aprobada y su idioma exacto:
 

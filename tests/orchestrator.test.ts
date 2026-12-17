@@ -69,6 +69,36 @@ test("closed inquiry is reused even if stored stage is QUALIFYING", async () => 
   assert.equal(f.conversation.stage, ConversationStage.COMPLETED); assert.equal(f.sent.length, 1);
 });
 
+test("only a confirmed accountant request pauses automation and confirms the handoff", async () => {
+  const f = fixture();
+  const requests: string[] = [];
+  f.orchestrator.requestAccountant = async (conversationId, messageId) => {
+    assert.equal(conversationId, f.conversation.id);
+    requests.push(messageId);
+    f.conversation.stage = ConversationStage.PENDING_HUMAN;
+    return true;
+  };
+  const offer = "Soy el asistente virtual de Conta Magno. ¿Quieres hablar con un contador?";
+  f.remote.setGeneration(async () => response({ ...finalOutput(), replyText: offer }));
+  await f.orchestrator.processIncoming(f.provider, f.incoming("identity", "¿Eres una IA?"));
+  assert.deepEqual(f.sent, [offer]);
+  assert.deepEqual(requests, []);
+
+  f.inquiry.status = InquiryStatus.CLOSED;
+  f.conversation.stage = ConversationStage.COMPLETED;
+  const confirmation = "Gracias. Un contador te dará seguimiento por aquí.";
+  f.remote.setGeneration(async () => response({
+    ...finalOutput("PENDING_HUMAN", { needsHuman: true }), replyText: confirmation
+  }));
+  await f.orchestrator.processIncoming(f.provider, f.incoming("consent", "Sí, por favor"));
+  await f.orchestrator.processIncoming(f.provider, f.incoming("after-request", "Gracias"));
+  assert.deepEqual(requests, [f.messages.find(message => message.providerMessageId === "consent").id]);
+  assert.deepEqual(f.sent, [offer, confirmation]);
+  assert.equal(f.conversation.stage, ConversationStage.PENDING_HUMAN);
+  assert.equal(f.inquiry.status, InquiryStatus.CLOSED);
+  assert.equal(f.effects.ownerTemplates, 0);
+});
+
 test("operator takeover during generation stops tools, data updates and WhatsApp", async () => {
   const f = fixture(); f.remote.setGeneration(async () => {
     await f.conversationService.takeHumanControl(f.conversation.id);

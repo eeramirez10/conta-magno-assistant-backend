@@ -1,12 +1,13 @@
 import { Request, Response } from "express";
 import { IncomingNotificationSettingsRequestDTO } from "../../../application/dtos/request/notifications/IncomingNotificationSettingsRequestDTO.js";
 import { IncomingNotificationApplicationService, NotificationTestUnavailableError } from "../../../application/services/IncomingNotificationApplicationService.js";
+import { notificationTypes } from "../../../domain/repositories/IIncomingNotificationRepository.js";
 
 export class SettingsAdminController {
   constructor(private readonly notifications: IncomingNotificationApplicationService) {}
 
   private availability() {
-    return { firstMessage: this.notifications.canSend("firstMessage"), newProspect: this.notifications.canSend("newProspect") };
+    return Object.fromEntries(notificationTypes.map(type => [type, this.notifications.canSend(type)]));
   }
 
   public async get(_req: Request, res: Response): Promise<void> {
@@ -20,8 +21,8 @@ export class SettingsAdminController {
   }
 
   public async test(req: Request, res: Response): Promise<void> {
-    const type = req.body?.type;
-    if (type !== "firstMessage" && type !== "newProspect") {
+    const type = notificationTypes.find(candidate => candidate === req.body?.type);
+    if (!type) {
       res.status(400).json({ message: "Selecciona el tipo de aviso que quieres probar" });
       return;
     }

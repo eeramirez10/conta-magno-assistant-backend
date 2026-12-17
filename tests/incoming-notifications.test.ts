@@ -16,7 +16,11 @@ const recipients = [
   { phone: "525533333333", firstMessage: false, newProspect: true },
   { phone: "525544444444", firstMessage: false, newProspect: false }
 ];
-const templateNames = { firstMessage: "nombre_aviso_mensaje_recibido", newProspect: "aviso_calificacion" };
+const templateNames = {
+  firstMessage: "nombre_aviso_mensaje_recibido",
+  accountantRequest: "nombre_aviso_mensaje_recibido",
+  newProspect: "aviso_calificacion"
+};
 const contactActivity = async (_id: string, work: () => Promise<void>) => work();
 
 function notificationsFixture() {
@@ -45,10 +49,10 @@ function notificationsFixture() {
   const makeService = () => new IncomingNotificationApplicationService(repository, metaClient, () => configured,
     (type) => ({ name: templateNames[type], languageCode: "es_MX" }));
   const service = makeService();
-  const record = (status = "PENDING") => {
+  const record = (status = "PENDING", kind: PendingIncomingNotification["kind"] = "firstMessage") => {
     for (const [i, item] of recipients.entries()) {
       const id = String(i);
-      deliveries.set(id, { id, status, recipient: item.phone, senderName: "María Pérez", senderWaId: "5215555555555", contactId: "contact" });
+      deliveries.set(id, { id, kind, status, recipient: item.phone, senderName: "María Pérez", senderWaId: "5215555555555", contactId: "contact" });
     }
   };
   return { service, makeService, repository, deliveries, sent, record,
@@ -57,6 +61,19 @@ function notificationsFixture() {
     setSend: (fn: typeof send) => { send = fn; },
     setConfigured: (value: boolean) => { configured = value; } };
 }
+
+test("accountant requests reuse the first-message template with independent recipient settings", async () => {
+  const f = notificationsFixture();
+  await f.service.saveSettings({ recipients: recipients.map((r, index) => ({ ...r, accountantRequest: index === 2 })) });
+  f.record("PENDING", "accountantRequest");
+  await Promise.all([f.service.dispatchPending(contactActivity), f.makeService().dispatchPending(contactActivity)]);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].toWaId, recipients[2].phone);
+  assert.equal(f.sent[0].templateName, templateNames.firstMessage);
+  assert.deepEqual(f.sent[0].bodyParameters, ["Solicitar un contador · María Pérez", "+525555555555"]);
+  assert.deepEqual((await f.service.testSavedSettings("accountantRequest")).map(item => item.recipient), [recipients[2].phone]);
+  assert.deepEqual(f.sent[1].bodyParameters, ["Solicitar un contador · Contacto de prueba", "+525555555555"]);
+});
 
 for (const [decision, label] of [["AUTO", "Prospecto"], ["REVIEW", "Por revisar"], ["BLOCKED", "Bloqueado"]]) {
   test(`dispatches a ready ${decision} notice once per eligible recipient, even across workers`, async () => {
@@ -168,6 +185,7 @@ test("settings validate both flags, normalize technical phone formats and enforc
   assert.deepEqual(IncomingNotificationSettingsRequestDTO.validate({ recipients: [] })[1], { recipients: [] });
   for (const invalid of [
     undefined, "525511111111", [{ phone: recipients[0].phone }], [{ ...recipients[0], firstMessage: "true" }],
+    [{ ...recipients[0], accountantRequest: "true" }],
     [{ ...recipients[0], phone: "555" }], [{ ...recipients[0], phone: "email@example.com" }],
     [recipients[0], { ...recipients[1], phone: "00525511111111" }],
     Array.from({ length: 11 }, (_, i) => ({ ...recipients[0], phone: String(525511111100 + i) }))
@@ -193,7 +211,7 @@ test("authenticated settings save all combinations without sending and validate 
       assert.equal(response.status, 401);
     }
     assert.deepEqual(await (await fetch(endpoint, { headers })).json(), {
-      data: { recipients: [] }, templatesAvailable: { firstMessage: true, newProspect: true }
+      data: { recipients: [] }, templatesAvailable: { firstMessage: true, newProspect: true, accountantRequest: true }
     });
     assert.equal((await postTest()).status, 400);
     assert.equal((await postTest("firstMessage")).status, 400);
